@@ -7,3 +7,7 @@ coverage/
 !.env.example
 keys*.json
 !keys.example.json
+
+# e2e harness scratch + report
+.e2e/
+lite_gateway_e2e_report.xml

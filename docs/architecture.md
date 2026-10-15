@@ -61,6 +61,9 @@ database (the installer tolerates their absence; `/health` reports `degraded`).
 - Unit: config, schemas, validation, captcha, rate limit, HTTP surface with fakes (vitest).
 - Schema: `service/test/db.integration.test.ts` against any PostgreSQL with
   `db/install_app.sh` applied (CI runs it on a throwaway postgres).
-- Next: an e2e job that starts a testnet HAF image with the l2_framework + lite apps
-  installed, runs the service against it with a dev-key gate, and drives `/reply`, `/post`,
-  `/edit`, `/delete` end to end (mirrors `lite_account/scripts/run_e2e_test.sh`).
+- End to end: `tests/e2e/test_lite_gateway.py` under the HAF test-tools harness
+  (`scripts/run_e2e_test.sh`, mirrors `lite_posts/scripts/run_e2e_test.sh`): hived + HAF +
+  the three apps + the gateway from a built image, driven by `service/src/cli/client.ts`.
+  Covers startup `register_gate`, `/reply` (first post registers the identity), `/post`,
+  `pool_busy`, name availability, `/sync-status`. `/edit` and `/delete` join once they are
+  enabled (per-version attestation in lite_posts).

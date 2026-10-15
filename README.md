@@ -59,6 +59,24 @@ pnpm --filter @hiveio/lite-gateway start
 `pnpm --filter @hiveio/lite-gateway dev` runs from source with reload. The full variable
 list is in `.env.example` and `service/src/config.ts`.
 
+### Smoke-test a deployment
+
+The bundle also ships a small client (`service/dist/cli/client.mjs`, `node /app/dist/cli/client.mjs`
+in the image) that does exactly what a browser does with `@hiveio/lite-account`: it keeps a
+device identity in a JSON file, builds the signed request and posts it.
+
+```bash
+C="node service/dist/cli/client.mjs"
+$C info          --gateway https://api.example/lite-gateway-api
+$C availability  --gateway $GW --name carol
+$C reply         --gateway $GW --identity carol.json --name carol --parent someone/some-post --body "hi"
+$C post          --gateway $GW --identity carol.json --name carol --category test --title "t" --body "b"
+```
+
+The identity file is created on first use (mode 0600) and marked registered after the first
+accepted post. Output is one JSON document; a refused relay call prints the gateway's error
+body and exits 1.
+
 The HAF database must have the `l2_framework`, `lite_account` and `lite_posts` apps
 installed (the service reads their schemas; it never writes them).
 
@@ -70,6 +88,21 @@ LITE_GATEWAY_TEST_DB_URL=postgresql://haf_admin@host/haf_block_log pnpm test   #
 docker build -t lite_gateway .
 ```
 
+### End to end
+
+`scripts/run_e2e_test.sh` runs `tests/e2e/test_lite_gateway.py` under the HAF test-tools
+harness inside a testnet HAF container: hived, HAF, the three apps, the gateway schema and the
+gateway itself (taken from a built image and run with the container's Node.js), then the
+client above as the browser. It covers startup `register_gate`, a first reply that registers
+the identity, a second reply, a root post, `pool_busy`, name availability and `/sync-status`.
+
+```bash
+HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:2a593f5c \
+HAF_SRC_DIR=~/src/hive/haf L2_FRAMEWORK_DIR=~/src/hive/l2_framework \
+LITE_ACCOUNT_DIR=~/src/hive/lite_account LITE_POSTS_DIR=~/src/hive/lite_posts \
+scripts/run_e2e_test.sh            # LITE_GATEWAY_IMAGE=... to test a registry image; KEEP_CONTAINER=1 to debug
+```
+
 CI (`.gitlab-ci.yml`): lint + typecheck, unit tests, the schema test against a throwaway
-PostgreSQL, image build. An end-to-end job against a testnet HAF with the apps installed is
-the next addition (see docs/architecture.md, "Testing").
+PostgreSQL, image build, then the end-to-end job above (plus a run under test custom_json
+ids) against the image just built.

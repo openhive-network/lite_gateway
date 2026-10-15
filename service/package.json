@@ -6,9 +6,10 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "build": "esbuild src/index.ts --bundle --platform=node --target=node22 --format=esm --packages=external --tsconfig=tsconfig.build.json --outfile=dist/index.mjs",
+    "build": "esbuild src/index.ts src/cli/client.ts --bundle --platform=node --target=node22 --format=esm --packages=external --tsconfig=tsconfig.build.json --outdir=dist --out-extension:.js=.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "start": "node dist/index.mjs"
+    "start": "node dist/index.mjs",
+    "client": "node dist/cli/client.mjs"
   },
   "dependencies": {
     "@fastify/cors": "^11.0.0",

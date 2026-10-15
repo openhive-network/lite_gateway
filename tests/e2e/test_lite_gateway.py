@@ -1,0 +1,285 @@
+"""End-to-end test for the lite gateway under the HAF test-tools harness.
+
+Runs inside a testnet HAF container (scripts/run_e2e_test.sh): an init node (hived) and a
+HAF node, the three apps installed (l2_framework `l2`, lite_account, lite_posts), the
+gateway's own schema installed, and the gateway itself running as a child process against
+that hived + that HAF database with ONE gate account in its pool. The client side is the
+bundled `client.mjs` (the same @hiveio/lite-account calls a browser makes).
+
+Scenarios:
+  startup       : the gateway broadcasts register_gate for its pool account at startup
+                  (signed by the account's own posting key) -> lite_posts.bridge_gates.
+  first reply   : a brand-new identity replies -> ONE L1 tx carrying the comment,
+                  register_account and attest_post -> lite_account knows the name,
+                  lite_posts indexes the comment and attests it under did:lite:<name>.
+  second reply  : the registered identity replies again without register_tx.
+  root post     : /post makes a root post; an immediate second root post is refused by the
+                  gateway with pool_busy (hived's 5-minute root interval) before reaching L1.
+  availability  : /names/<n>/availability reports lite-taken and L1-taken names.
+  sync-status   : the uniform haf_api_node probe follows the lite_posts context.
+
+Env (set by run_e2e_test.sh):
+  LITE_GATEWAY_APP_DIR  the deployed gateway tree (dist/, db/, node_modules/)
+  L2_FRAMEWORK_DIR, LITE_ACCOUNT_DIR, LITE_POSTS_DIR  app checkouts (installers)
+  LITE_ACCOUNT_APP_ID, LITE_POSTS_APP_ID  optional custom_json ids (on-chain namespace)
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+import test_tools as tt
+from sqlalchemy.sql import text
+
+from haf_local_tools.haf_node.monolithic_workaround import apply_block_log_type_to_monolithic_workaround
+from haf_local_tools.system.haf import connect_nodes
+
+GATEWAY_APP_DIR = Path(os.environ["LITE_GATEWAY_APP_DIR"])
+L2_FRAMEWORK_DIR = Path(os.environ["L2_FRAMEWORK_DIR"])
+LITE_ACCOUNT_DIR = Path(os.environ["LITE_ACCOUNT_DIR"])
+LITE_POSTS_DIR = Path(os.environ["LITE_POSTS_DIR"])
+LA_SCHEMA, LP_SCHEMA = "lite_account", "lite_posts"
+LA = os.getenv("LITE_ACCOUNT_APP_ID", LA_SCHEMA)
+LP = os.getenv("LITE_POSTS_APP_ID", LP_SCHEMA)
+GATE = "gate1"
+
+
+# --------------------------------------------------------------------------- #
+# HAF apps
+# --------------------------------------------------------------------------- #
+def install_apps(url: str) -> None:
+    for d, app_id in ((L2_FRAMEWORK_DIR, None), (LITE_ACCOUNT_DIR, LA), (LITE_POSTS_DIR, LP)):
+        args = [str(d / "scripts" / "install_app.sh"), f"--postgres-url={url}"]
+        if app_id is not None:
+            args.append(f"--app-id={app_id}")
+        subprocess.run(args, check=True)
+
+
+def _run_loop(url: str, schema: str, head: int) -> None:
+    with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False) as f:
+        f.write(f"SET search_path TO {schema}, hive, hafd, public;\n")
+        f.write(f"CALL main('{schema}'::hive.context_name, {head});\n")
+        path = f.name
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-f", path], check=True)
+
+
+def settle(init_node, haf_node, blocks: int = 3) -> int:
+    """Wait for the broadcast transactions to be in blocks, then drive the three app loops."""
+    init_node.wait_number_of_blocks(blocks)
+    head = init_node.get_last_block_number()
+    haf_node.wait_for_block_with_number(head)
+    for schema in ("l2", LA_SCHEMA, LP_SCHEMA):
+        _run_loop(haf_node.database_url, schema, head)
+    return head
+
+
+# --------------------------------------------------------------------------- #
+# gateway process + HTTP
+# --------------------------------------------------------------------------- #
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def with_user(url: str, user: str) -> str:
+    parts = urlsplit(url)
+    host = parts.hostname or "127.0.0.1"
+    netloc = f"{user}@{host}" + (f":{parts.port}" if parts.port else "")
+    return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+
+
+def http_get(url: str) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+class Gateway:
+    def __init__(self, workdir: Path, env: dict[str, str], log_path: Path):
+        self.url = f"http://127.0.0.1:{env['LITE_GATEWAY_PORT']}"
+        self.log_path = log_path
+        self.log = open(log_path, "w")
+        self.proc = subprocess.Popen(
+            ["node", str(GATEWAY_APP_DIR / "dist" / "index.mjs")],
+            env={**os.environ, **env}, cwd=workdir, stdout=self.log, stderr=subprocess.STDOUT,
+        )
+
+    def wait_ready(self, timeout: float = 60) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f"gateway exited early:\n{self.log_path.read_text()}")
+            try:
+                status, body = http_get(f"{self.url}/health")
+                if status == 200 and body.get("status") == "ok":
+                    return body
+            except (urllib.error.URLError, ConnectionError, json.JSONDecodeError):
+                pass
+            time.sleep(0.5)
+        raise RuntimeError(f"gateway not healthy in {timeout}s:\n{self.log_path.read_text()}")
+
+    def client(self, *args: str) -> tuple[int, dict]:
+        res = subprocess.run(
+            ["node", str(GATEWAY_APP_DIR / "dist" / "cli" / "client.mjs"), *args, "--gateway", self.url],
+            capture_output=True, text=True,
+        )
+        out = res.stdout.strip() or res.stderr.strip()
+        try:
+            return res.returncode, json.loads(out)
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"client output not JSON (rc={res.returncode}): {out}\n{res.stderr}") from e
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.log.close()
+
+
+# --------------------------------------------------------------------------- #
+# queries
+# --------------------------------------------------------------------------- #
+def scalar(session, sql: str, **params):
+    return session.execute(text(sql), params).scalar()
+
+
+def attested_did(session, l1_author: str, permlink: str):
+    return scalar(session, "SELECT lite_author_did FROM lite_posts.attested_posts WHERE l1_author=:a AND permlink=:p",
+                  a=l1_author, p=permlink)
+
+
+# --------------------------------------------------------------------------- #
+# test
+# --------------------------------------------------------------------------- #
+def test_lite_gateway_e2e(haf_node, tmp_path: Path):
+    init_node = tt.InitNode()
+    apply_block_log_type_to_monolithic_workaround(init_node)
+    init_node.run()
+    connect_nodes(init_node, haf_node)
+    haf_node.run(wait_for_live=True)
+    session = haf_node.session
+    install_apps(haf_node.database_url)
+
+    # --- the gate account: an ordinary L1 account whose posting key the gateway holds ---
+    wallet = tt.Wallet(attach_to=init_node)
+    gate_owner = tt.Account(GATE, secret="owner")
+    gate_post = tt.Account(GATE, secret="posting")
+    wallet.api.create_account_with_keys("initminer", GATE, "{}", gate_owner.public_key, gate_owner.public_key,
+                                        gate_post.public_key, gate_owner.public_key)
+    wallet.api.transfer_to_vesting("initminer", GATE, tt.Asset.Test(100))   # RC for posting
+    wallet.api.post_comment("initminer", "base", "", "test", "base", "body", "{}")  # the parent to reply to
+    init_node.wait_number_of_blocks(1)
+
+    # --- gateway schema + process ---
+    subprocess.run([str(GATEWAY_APP_DIR / "db" / "install_app.sh"), f"--postgres-url={haf_node.database_url}"],
+                   check=True)
+    keys_file = tmp_path / "keys.json"
+    keys_file.write_text(json.dumps({"accounts": [{"account": GATE, "posting_wif": gate_post.private_key,
+                                                   "pool": "default"}]}))
+    chain_id = init_node.api.database.get_version().chain_id
+    hive_api = str(init_node.http_endpoint)
+    if not hive_api.startswith("http"):
+        hive_api = f"http://{hive_api}"
+    hive_api = hive_api.replace("0.0.0.0", "127.0.0.1")
+    env = {
+        "LITE_GATEWAY_HOST": "127.0.0.1",
+        "LITE_GATEWAY_PORT": str(free_port()),
+        "LITE_GATEWAY_DB_URL": with_user(haf_node.database_url, "lite_gateway_owner"),
+        "LITE_GATEWAY_HIVE_API": hive_api,
+        "LITE_GATEWAY_CHAIN_ID": chain_id,
+        "LITE_GATEWAY_ACCOUNT_APP": LA,
+        "LITE_GATEWAY_POSTS_APP": LP,
+        "LITE_GATEWAY_KEYS_FILE": str(keys_file),
+        "LITE_GATEWAY_CAPTCHA": "none",
+        "LITE_GATEWAY_LOG_LEVEL": "debug",
+    }
+    gw = Gateway(tmp_path, env, tmp_path / "gateway.log")
+    try:
+        _run(gw, init_node, haf_node, session, tmp_path)
+    except Exception:
+        print("---- gateway log ----")
+        print((tmp_path / "gateway.log").read_text())
+        raise
+    finally:
+        gw.stop()
+
+
+def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path) -> None:
+    health = gw.wait_ready()
+    assert health["apps"] == {"lite_account": True, "lite_posts": True}, health
+    assert health["gateways"] == 1, health
+
+    # ---- startup: register_gate was broadcast by the gateway ----
+    head = settle(init_node, haf_node)
+    assert scalar(session, "SELECT 1 FROM lite_posts.bridge_gates WHERE account_name=:a", a=GATE) == 1
+    status, body = http_get(f"{gw.url}/sync-status")
+    assert status == 200 and body["last_block_num"] == head, body
+    assert body["last_block_time"], body
+
+    # ---- first reply by a brand-new identity (register_account + comment + attest in one L1 tx) ----
+    alice = tmp_path / "alice.json"
+    rc, r1 = gw.client("reply", "--identity", str(alice), "--name", "alice", "--parent", "initminer/base",
+                       "--body", "hello from a lite account", "--tags", "test")
+    assert rc == 0 and r1["ok"] is True, r1
+    assert r1["l1_author"] == GATE
+    assert json.loads(alice.read_text())["registered"] is True
+    head = settle(init_node, haf_node)
+    assert scalar(session, "SELECT 1 FROM lite_account.lite_accounts WHERE name='alice'") == 1
+    assert scalar(session, "SELECT 1 FROM lite_posts.bridge_posts WHERE l1_author=:a AND permlink=:p",
+                  a=GATE, p=r1["permlink"]) == 1
+    assert attested_did(session, GATE, r1["permlink"]) == "did:lite:alice"
+    assert scalar(session, "SELECT kind FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
+                  a=GATE, p=r1["permlink"]) == "reply"
+    assert scalar(session, "SELECT tier FROM lite_gateway.identities WHERE did='did:lite:alice'") is not None
+
+    # ---- second reply, already registered: no register_tx, waits out the 3s reply interval ----
+    rc, r2 = gw.client("reply", "--identity", str(alice), "--name", "alice", "--parent", "initminer/base",
+                       "--body", "second reply")
+    assert rc == 0 and r2["ok"] is True, r2
+    assert r2["permlink"] != r1["permlink"]
+
+    # ---- a root post through /post, then pool_busy for an immediate second one ----
+    rc, p1 = gw.client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
+                       "--title", "a lite root post", "--body", "root body", "--tags", "test,lite")
+    assert rc == 0 and p1["ok"] is True, p1
+    rc, p2 = gw.client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
+                       "--title", "too soon", "--body", "root body 2")
+    assert rc == 1 and p2["ok"] is False and p2["code"] == "pool_busy", p2
+
+    settle(init_node, haf_node)
+    assert attested_did(session, GATE, r2["permlink"]) == "did:lite:alice"
+    assert attested_did(session, GATE, p1["permlink"]) == "did:lite:alice"
+    assert scalar(session, "SELECT kind FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
+                  a=GATE, p=p1["permlink"]) == "root"
+    assert scalar(session, "SELECT root_posts FROM lite_gateway.quota_ledger WHERE did='did:lite:alice' "
+                           "ORDER BY day DESC LIMIT 1") == 1
+    assert scalar(session, "SELECT count(*) FROM lite_posts.l2_receipts WHERE status='applied'") >= 4  # gate + 3 attests
+
+    # ---- a second identity cannot take a registered lite name or an L1 name ----
+    rc, avail = gw.client("availability", "--name", "alice")
+    assert avail["available"] is False and avail["lite_taken"] is True, avail
+    rc, avail = gw.client("availability", "--name", "initminer")
+    assert avail["available"] is False and avail["l1_taken"] is True, avail
+    rc, avail = gw.client("availability", "--name", "carol")
+    assert avail["available"] is True, avail
+    mallory = tmp_path / "mallory.json"
+    rc, taken = gw.client("reply", "--identity", str(mallory), "--name", "alice", "--parent", "initminer/base",
+                          "--body", "impostor")
+    assert rc == 1 and taken["code"] == "name_taken", taken
+    rc, taken = gw.client("reply", "--identity", str(tmp_path / "m2.json"), "--name", "initminer",
+                          "--parent", "initminer/base", "--body", "impostor")
+    assert rc == 1 and taken["code"] == "name_taken", taken
