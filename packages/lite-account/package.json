@@ -1,0 +1,31 @@
+{
+  "name": "@hiveio/lite-account",
+  "version": "0.2.0",
+  "description": "Lite-account (L2) protocol primitives for Hive: JCS digest, secp256k1 device keys, L2 op builders, relay request builder and validator",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --root ../.. packages/lite-account"
+  },
+  "dependencies": {
+    "@noble/curves": "1.4.2",
+    "@noble/hashes": "1.4.0",
+    "@scure/base": "1.1.9"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  }
+}

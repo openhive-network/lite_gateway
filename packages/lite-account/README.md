@@ -1,0 +1,14 @@
+# @hiveio/lite-account
+
+Protocol primitives for Hive lite accounts (L2-native accounts, hive/haf#214), shared by
+the gateway service and by frontends such as Denser:
+
+- `jcs` / `digest`: RFC 8785 canonicalization and the L2 signing digest `sha256(chain_id || JCS(value))`,
+  byte-identical to HAF's `hive.l2_transaction_digest`.
+- `keys` / `sign`: Hive-format secp256k1 keys and canonical recoverable signatures.
+- `ops`: builders for the L2 operations of the `lite_account` and `lite_posts` apps.
+- `names` / `permlink`: name grammars (lite and L1) and permlink minting.
+- `reply-flow` / `relay` / `relay-validate`: what the browser builds, what it sends to a gateway,
+  and the gateway's pure validation of it.
+
+Published to the hive group npm registry on GitLab; frontends depend on it instead of vendoring it.

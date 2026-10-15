@@ -1,0 +1,3 @@
+{
+  "accounts": [{ "account": "test-broadcaster", "posting_wif": "5...posting private key...", "pool": "default" }]
+}

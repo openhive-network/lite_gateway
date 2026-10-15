@@ -1,0 +1,62 @@
+import { describe, expect, it } from 'vitest';
+import { loadConfig } from '../src/config';
+
+const BASE = { LITE_GATEWAY_DB_URL: 'postgresql://lite_gateway_owner@localhost/haf_block_log' };
+
+describe('loadConfig', () => {
+  it('reads a single-account deployment from the environment with defaults', () => {
+    const cfg = loadConfig({
+      ...BASE,
+      LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster',
+      LITE_GATEWAY_GATE_POSTING_WIF: '5K'
+    });
+    expect(cfg.gates).to.deep.equal([{ account: 'test-broadcaster', postingWif: '5K', pool: 'default' }]);
+    expect(cfg.apps).to.deep.equal({ account: 'lite_account', posts: 'lite_posts' });
+    expect(cfg.rootIntervalS).to.equal(300);
+    expect(cfg.replyIntervalS).to.equal(3);
+    expect(cfg.quota).to.deep.equal({ rootPerDay: 3, repliesPerDay: 60 });
+    expect(cfg.enableEdits).to.equal(false);
+    expect(cfg.captcha.provider).to.equal('none');
+    expect(cfg.publicUrl).to.equal('/lite-gateway-api');
+  });
+  it('reads a pool from the keys file and rejects duplicate accounts', () => {
+    const file = JSON.stringify({
+      accounts: [
+        { account: 'gate-a', posting_wif: 'A' },
+        { account: 'gate-b', posting_wif: 'B', pool: 'trusted' }
+      ]
+    });
+    const cfg = loadConfig(
+      { ...BASE, LITE_GATEWAY_KEYS_FILE: '/keys.json', LITE_GATEWAY_ENABLE_EDITS: 'true' },
+      () => file
+    );
+    expect(cfg.gates.map((g) => `${g.account}@${g.pool}`)).to.deep.equal(['gate-a@default', 'gate-b@trusted']);
+    expect(cfg.enableEdits).to.equal(true);
+    const dup = JSON.stringify({
+      accounts: [
+        { account: 'gate-a', posting_wif: 'A' },
+        { account: 'gate-a', posting_wif: 'B' }
+      ]
+    });
+    expect(() => loadConfig({ ...BASE, LITE_GATEWAY_KEYS_FILE: '/k' }, () => dup)).to.throw(/listed twice/);
+  });
+  it('refuses to start without keys, with a bad chain id, or turnstile without a secret', () => {
+    expect(() => loadConfig({ ...BASE })).to.throw(/LITE_GATEWAY_KEYS_FILE/);
+    expect(() =>
+      loadConfig({
+        ...BASE,
+        LITE_GATEWAY_GATE_ACCOUNT: 'x',
+        LITE_GATEWAY_GATE_POSTING_WIF: '5',
+        LITE_GATEWAY_CHAIN_ID: 'zz'
+      })
+    ).to.throw(/bad configuration/);
+    expect(() =>
+      loadConfig({
+        ...BASE,
+        LITE_GATEWAY_GATE_ACCOUNT: 'gate',
+        LITE_GATEWAY_GATE_POSTING_WIF: '5',
+        LITE_GATEWAY_CAPTCHA: 'turnstile'
+      })
+    ).to.throw(/TURNSTILE_SECRET/);
+  });
+});

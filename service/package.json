@@ -1,0 +1,28 @@
+{
+  "name": "@hiveio/lite-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Lite-account gateway: relays bridged comments for lite accounts through a pool of L1 accounts",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "esbuild src/index.ts --bundle --platform=node --target=node22 --format=esm --packages=external --tsconfig=tsconfig.build.json --outfile=dist/index.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/index.mjs"
+  },
+  "dependencies": {
+    "@fastify/cors": "^11.0.0",
+    "@hiveio/lite-account": "workspace:*",
+    "@hiveio/wax": "1.28.6-rc10-stable.260326112051",
+    "fastify": "^5.4.0",
+    "pg": "^8.16.0",
+    "pino": "^9.7.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.15.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,416 @@
+/**
+ * The OpenAPI document, served at `/` and `/openapi.json` (haf_api_node's Swagger UI loads
+ * the labelled URL's root, exactly as it does for PostgREST apps). Hand-maintained next to
+ * schema.ts; openapi.test.ts keeps the two in step.
+ */
+const l2Transaction = {
+  type: 'object',
+  description: 'An L2 transaction envelope (l2_framework): signed fields + Hive-format recoverable signatures.',
+  required: ['app', 'version', 'operations', 'expiration', 'signatures'],
+  properties: {
+    app: {
+      type: 'string',
+      maxLength: 32,
+      description: "custom_json id of the target app (= this gateway's namespace)"
+    },
+    version: { type: 'integer', enum: [1] },
+    operations: {
+      type: 'array',
+      minItems: 1,
+      maxItems: 4,
+      items: {
+        type: 'object',
+        required: ['method', 'args'],
+        properties: { method: { type: 'string' }, args: { type: 'object' } }
+      }
+    },
+    expiration: {
+      type: 'string',
+      example: '2026-10-15T12:00:00',
+      description: 'ISO-8601 seconds, UTC, no zone suffix'
+    },
+    nonce: { type: 'string', maxLength: 128 },
+    signatures: { type: 'array', maxItems: 4, items: { type: 'string', pattern: '^[0-9a-f]{130}$' } }
+  }
+};
+
+const commentContent = {
+  type: 'object',
+  description: 'The exact comment content the attestation commits to; posted byte-for-byte.',
+  required: ['parent_author', 'parent_permlink', 'title', 'body', 'tags'],
+  properties: {
+    parent_author: { type: 'string', maxLength: 16, description: "'' for a root post" },
+    parent_permlink: {
+      type: 'string',
+      maxLength: 256,
+      description: 'parent permlink, or the community / first tag of a root post'
+    },
+    title: { type: 'string', maxLength: 256 },
+    body: { type: 'string' },
+    tags: { type: 'array', maxItems: 10, items: { type: 'string', maxLength: 64 } }
+  }
+};
+
+const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
+
+const relayOk = {
+  type: 'object',
+  required: ['ok', 'trx_id', 'l1_author', 'permlink'],
+  properties: {
+    ok: { type: 'boolean', enum: [true] },
+    trx_id: { type: 'string' },
+    l1_author: { type: 'string', description: 'the gate account that posted on L1' },
+    permlink: { type: 'string' }
+  }
+};
+
+const relayError = {
+  type: 'object',
+  required: ['ok', 'code', 'message'],
+  properties: {
+    ok: { type: 'boolean', enum: [false] },
+    code: {
+      type: 'string',
+      enum: [
+        'invalid_request',
+        'content_mismatch',
+        'bad_signature',
+        'rate_limited',
+        'permlink_taken',
+        'broadcast_failed',
+        'relay_unavailable',
+        'pool_busy',
+        'quota_exceeded',
+        'banned',
+        'wrong_gateway',
+        'not_owner',
+        'not_found',
+        'name_taken',
+        'captcha_required',
+        'captcha_failed',
+        'edits_disabled'
+      ]
+    },
+    message: { type: 'string' },
+    retry_after_s: { type: 'integer', description: "present with pool_busy: seconds until the account's slot frees" }
+  }
+};
+
+const errorResponses = {
+  '400': {
+    description: 'malformed or unverifiable request',
+    content: { 'application/json': { schema: ref('RelayError') } }
+  },
+  '403': {
+    description: 'banned identity or not the post owner',
+    content: { 'application/json': { schema: ref('RelayError') } }
+  },
+  '404': {
+    description: 'unknown lite account or post',
+    content: { 'application/json': { schema: ref('RelayError') } }
+  },
+  '409': {
+    description: 'wrong gateway account, name or permlink taken',
+    content: { 'application/json': { schema: ref('RelayError') } }
+  },
+  '429': {
+    description: 'rate limited or daily quota reached',
+    content: { 'application/json': { schema: ref('RelayError') } }
+  },
+  '502': { description: 'the L1 broadcast failed', content: { 'application/json': { schema: ref('RelayError') } } },
+  '503': {
+    description: 'gateway slot busy (retry_after_s) or service unavailable',
+    content: { 'application/json': { schema: ref('RelayError') } }
+  }
+};
+
+const relayResponses = {
+  '200': { description: 'broadcast', content: { 'application/json': { schema: ref('RelayOk') } } },
+  ...errorResponses
+};
+
+const jsonBody = (schema: string) => ({ required: true, content: { 'application/json': { schema: ref(schema) } } });
+
+const NEW_POST_DESCRIPTION =
+  'Validates the L2 transactions (attest_post signed by the lite posting key over the exact content; an unsigned ' +
+  "register_account on the first post), checks the identity's daily quota and the gate account's posting interval, " +
+  'then broadcasts comment + custom_jsons as one L1 transaction signed by the gate account named in attest_post.l1_author. ' +
+  "That account must be one of this gateway's (GET /gates/next tells the client which to sign for).";
+
+export function buildOpenApi(publicUrl: string): Record<string, unknown> {
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: 'Lite Gateway API',
+      version: '0.1.0',
+      description:
+        'Relays bridged comments for Hive lite accounts (L2-native accounts, hive/haf#214) through a pool of L1 ' +
+        'gate accounts that pay the resource credits. Clients build and sign L2 transactions with @hiveio/lite-account.'
+    },
+    servers: [{ url: publicUrl, description: 'this gateway' }],
+    tags: [{ name: 'info' }, { name: 'relay' }, { name: 'health' }],
+    paths: {
+      '/info': {
+        get: {
+          tags: ['info'],
+          summary: 'What this gateway serves',
+          description:
+            'Chain id, app namespace, pools, CAPTCHA policy and limits. gate_account is the account to sign a reply for right now.',
+          responses: { '200': { description: 'ok', content: { 'application/json': { schema: ref('Info') } } } }
+        }
+      },
+      '/gates': {
+        get: {
+          tags: ['info'],
+          summary: 'Pool accounts and their slot state',
+          responses: { '200': { description: 'ok', content: { 'application/json': { schema: ref('Gates') } } } }
+        }
+      },
+      '/gates/next': {
+        get: {
+          tags: ['info'],
+          summary: 'Which account to sign for next',
+          description:
+            'The pool account whose slot for the given kind frees soonest. Sign attest_post.l1_author with it.',
+          parameters: [
+            { name: 'kind', in: 'query', schema: { type: 'string', enum: ['reply', 'root'], default: 'reply' } },
+            { name: 'pool', in: 'query', schema: { type: 'string', default: 'default' } }
+          ],
+          responses: {
+            '200': { description: 'ok', content: { 'application/json': { schema: ref('NextGate') } } },
+            '404': {
+              description: 'no enabled account in that pool',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
+        }
+      },
+      '/names/{name}/availability': {
+        get: {
+          tags: ['info'],
+          summary: 'Can this lite name be registered here?',
+          description:
+            'Checks the lite grammar, the L1 grammar (graduation needs both), the lite registry and L1 accounts.',
+          parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            '200': { description: 'ok', content: { 'application/json': { schema: ref('NameAvailability') } } }
+          }
+        }
+      },
+      '/reply': {
+        post: {
+          tags: ['relay'],
+          summary: 'Relay a reply',
+          description: NEW_POST_DESCRIPTION,
+          requestBody: jsonBody('RelayNewRequest'),
+          responses: relayResponses
+        }
+      },
+      '/post': {
+        post: {
+          tags: ['relay'],
+          summary: 'Relay a root post',
+          description: NEW_POST_DESCRIPTION,
+          requestBody: jsonBody('RelayNewRequest'),
+          responses: relayResponses
+        }
+      },
+      '/edit': {
+        post: {
+          tags: ['relay'],
+          summary: 'Relay an edit of a bridged post',
+          description:
+            'Re-posts the comment with new content and a new attestation, from the same gate account (L1 identifies a comment by author + permlink). Disabled (501) until per-version attestation exists in lite_posts.',
+          requestBody: jsonBody('RelayEditRequest'),
+          responses: {
+            ...relayResponses,
+            '501': {
+              description: 'edits disabled on this gateway',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
+        }
+      },
+      '/delete': {
+        post: {
+          tags: ['relay'],
+          summary: 'Relay a delete of a bridged post',
+          description:
+            "delete_comment by the gate plus the lite account's signed retract_post. L1 refuses deletes of comments with replies or net-positive votes.",
+          requestBody: jsonBody('RelayDeleteRequest'),
+          responses: {
+            ...relayResponses,
+            '501': {
+              description: 'deletes disabled on this gateway',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
+        }
+      },
+      '/api/lite-reply': {
+        get: {
+          tags: ['info'],
+          summary: 'v0 alias of GET /info',
+          deprecated: true,
+          responses: { '200': { description: 'ok', content: { 'application/json': { schema: ref('Info') } } } }
+        },
+        post: {
+          tags: ['relay'],
+          summary: 'v0 alias of POST /reply',
+          deprecated: true,
+          requestBody: jsonBody('RelayNewRequest'),
+          responses: relayResponses
+        }
+      },
+      '/health': {
+        get: {
+          tags: ['health'],
+          summary: 'Process, database and app-schema health',
+          responses: {
+            '200': { description: 'healthy', content: { 'application/json': { schema: ref('Health') } } },
+            '503': { description: 'unhealthy', content: { 'application/json': { schema: ref('Health') } } }
+          }
+        }
+      },
+      '/sync-status': {
+        get: {
+          tags: ['health'],
+          summary: 'Uniform HAF-app sync status (of the lite_posts context this gateway reads)',
+          responses: {
+            '200': { description: 'ok', content: { 'application/json': { schema: ref('SyncStatus') } } },
+            '503': {
+              description: 'the lite_posts app is not installed',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
+        }
+      }
+    },
+    components: {
+      schemas: {
+        L2Transaction: l2Transaction,
+        CommentContent: commentContent,
+        RelayNewRequest: {
+          type: 'object',
+          required: ['attester', 'comment', 'attest_tx'],
+          properties: {
+            attester: { type: 'string', description: 'lite account name (without did:lite:)' },
+            comment: ref('CommentContent'),
+            register_tx: { ...ref('L2Transaction'), description: 'first post only: unsigned register_account' },
+            attest_tx: { ...ref('L2Transaction'), description: 'one attest_post, signed by the lite posting key' },
+            client_id: { type: 'string', maxLength: 128, description: 'opaque per-browser id, rate limiting only' },
+            captcha_token: { type: 'string', description: 'required with register_tx when the gateway runs a CAPTCHA' }
+          }
+        },
+        RelayEditRequest: {
+          type: 'object',
+          required: ['attester', 'l1_author', 'permlink', 'comment', 'attest_tx'],
+          properties: {
+            attester: { type: 'string' },
+            l1_author: { type: 'string', description: 'the gate account that posted the original' },
+            permlink: { type: 'string' },
+            comment: ref('CommentContent'),
+            attest_tx: {
+              ...ref('L2Transaction'),
+              description: 'attest_post over the NEW content, same l1_author/permlink'
+            },
+            client_id: { type: 'string', maxLength: 128 }
+          }
+        },
+        RelayDeleteRequest: {
+          type: 'object',
+          required: ['attester', 'l1_author', 'permlink', 'retract_tx'],
+          properties: {
+            attester: { type: 'string' },
+            l1_author: { type: 'string' },
+            permlink: { type: 'string' },
+            retract_tx: {
+              ...ref('L2Transaction'),
+              description: 'one retract_post { author, l1_author, permlink }, signed by the lite posting key'
+            },
+            client_id: { type: 'string', maxLength: 128 }
+          }
+        },
+        RelayOk: relayOk,
+        RelayError: relayError,
+        Info: {
+          type: 'object',
+          required: ['enabled', 'gate_account', 'chain_id', 'apps', 'pools', 'captcha', 'limits', 'features'],
+          properties: {
+            enabled: { type: 'boolean' },
+            gate_account: { type: 'string', description: 'account to sign a reply for right now (v0 contract)' },
+            chain_id: { type: 'string' },
+            apps: { type: 'object', properties: { account: { type: 'string' }, posts: { type: 'string' } } },
+            pools: { type: 'array', items: { type: 'string' } },
+            captcha: { type: 'object', properties: { provider: { type: 'string' }, required: { type: 'boolean' } } },
+            limits: {
+              type: 'object',
+              properties: {
+                root_posts_per_day: { type: 'integer' },
+                replies_per_day: { type: 'integer' },
+                max_body_bytes: { type: 'integer' },
+                max_expiration_minutes: { type: 'integer' }
+              }
+            },
+            features: { type: 'object', properties: { edits: { type: 'boolean' } } }
+          }
+        },
+        Gates: {
+          type: 'object',
+          properties: {
+            gates: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  account: { type: 'string' },
+                  pool: { type: 'string' },
+                  enabled: { type: 'boolean' },
+                  accepts_new: { type: 'boolean' },
+                  last_root_post_at: { type: ['string', 'null'], format: 'date-time' },
+                  last_reply_at: { type: ['string', 'null'], format: 'date-time' }
+                }
+              }
+            }
+          }
+        },
+        NextGate: {
+          type: 'object',
+          required: ['account', 'available_in_s'],
+          properties: { account: { type: 'string' }, available_in_s: { type: 'integer' } }
+        },
+        NameAvailability: {
+          type: 'object',
+          required: ['name', 'available', 'lite_grammar_ok', 'l1_grammar_ok', 'lite_taken', 'l1_taken'],
+          properties: {
+            name: { type: 'string' },
+            available: {
+              type: 'boolean',
+              description: 'registrable here: both grammars valid and taken in neither namespace'
+            },
+            lite_grammar_ok: { type: 'boolean' },
+            l1_grammar_ok: { type: 'boolean' },
+            lite_taken: { type: 'boolean' },
+            l1_taken: { type: 'boolean' }
+          }
+        },
+        Health: {
+          type: 'object',
+          properties: {
+            status: { type: 'string', enum: ['ok', 'degraded', 'down'] },
+            database: { type: 'boolean' },
+            apps: {
+              type: 'object',
+              properties: { lite_account: { type: 'boolean' }, lite_posts: { type: 'boolean' } }
+            },
+            gateways: { type: 'integer' }
+          }
+        },
+        SyncStatus: {
+          type: 'object',
+          properties: { last_block_num: { type: 'integer' }, last_block_time: { type: ['string', 'null'] } }
+        }
+      }
+    }
+  };
+}

@@ -1,0 +1,121 @@
+stages:
+  - lint
+  - test
+  - build
+
+variables:
+  GIT_STRATEGY: fetch
+  GIT_DEPTH: 0
+  GIT_CLONE_PATH: $CI_BUILDS_DIR/fetch/$CI_RUNNER_SHORT_TOKEN/$CI_CONCURRENT_ID/$CI_PROJECT_PATH
+  NODE_IMAGE: 'node:22-alpine'
+
+include:
+  - template: Workflows/Branch-Pipelines.gitlab-ci.yml
+  - project: 'hive/common-ci-configuration'
+    ref: develop
+    file:
+      - '/templates/docker_image_jobs.gitlab-ci.yml'
+
+default:
+  hooks:
+    pre_get_sources_script:
+      - |
+        (
+        cd "${CI_PROJECT_DIR:-/builds}" 2>/dev/null || exit 0
+        if [ -d ".git" ]; then
+          find .git -name "*.lock" -delete 2>/dev/null || true
+          if ! git rev-parse HEAD >/dev/null 2>&1; then
+            rm -rf .git
+          fi
+        fi
+        )
+
+.node_job:
+  image: $NODE_IMAGE
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+  before_script:
+    - corepack enable
+    - pnpm install --frozen-lockfile
+  cache:
+    key: pnpm-store
+    paths:
+      - .pnpm-store
+  tags:
+    - public-runner-docker
+
+lint:
+  extends: .node_job
+  stage: lint
+  script:
+    - pnpm lint
+    - pnpm format
+    - pnpm typecheck
+
+lint_bash_scripts:
+  stage: lint
+  image: koalaman/shellcheck-alpine:latest
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+  script:
+    - find . -name .git -type d -prune -o -name node_modules -type d -prune -o -type f -name
+      \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
+  artifacts:
+    paths:
+      - shellcheck-checkstyle-result.xml
+    when: always
+  tags:
+    - public-runner-docker
+
+# Unit tests (package + service). The database integration test runs only when a
+# LITE_GATEWAY_TEST_DB_URL with db/install_app.sh applied is provided (see test_db below).
+unit_tests:
+  extends: .node_job
+  stage: test
+  script:
+    - pnpm test -- --reporter=junit --outputFile=junit.xml
+  artifacts:
+    when: always
+    reports:
+      junit: junit.xml
+
+# Schema + scheduler/quota SQL against a throwaway PostgreSQL. hive.accounts_view and the
+# lite app schemas are not present there, so only the lite_gateway-local tests run; the
+# full path (HAF + apps + service) is the e2e job to add once the apps have compose entries.
+test_db:
+  extends: .node_job
+  stage: test
+  services:
+    - name: postgres:17-alpine
+      alias: postgres
+  variables:
+    POSTGRES_DB: haf_block_log
+    POSTGRES_USER: haf_admin
+    POSTGRES_HOST_AUTH_METHOD: trust
+    LITE_GATEWAY_TEST_DB_URL: postgresql://haf_admin@postgres:5432/haf_block_log
+  script:
+    - apk add --no-cache bash postgresql-client
+    # a bare PostgreSQL has no HAF role groups; create the one the installer attaches to
+    - psql "$LITE_GATEWAY_TEST_DB_URL" -c "CREATE ROLE hive_applications_group;"
+    - bash db/install_app.sh --postgres-url="$LITE_GATEWAY_TEST_DB_URL"
+    - pnpm vitest run service/test/db.integration.test.ts
+
+build_image:
+  extends: .docker_image_builder_job_template
+  stage: build
+  needs: [lint, unit_tests]
+  variables:
+    GIT_SUBMODULE_STRATEGY: none
+  script:
+    - docker login -u "$CI_REGISTRY_USER" -p "$CI_REGISTRY_PASSWORD" "$CI_REGISTRY"
+    - docker build --build-arg GIT_COMMIT_SHA="$CI_COMMIT_SHA" --build-arg GIT_CURRENT_BRANCH="$CI_COMMIT_REF_NAME"
+      --build-arg BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" --build-arg CI_COMMIT_TAG="$CI_COMMIT_TAG"
+      -t "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" .
+    - docker push "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        docker tag "$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA" "$CI_REGISTRY_IMAGE:latest"
+        docker push "$CI_REGISTRY_IMAGE:latest"
+      fi
+  tags:
+    - public-runner-docker

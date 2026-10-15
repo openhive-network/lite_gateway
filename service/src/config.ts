@@ -1,0 +1,142 @@
+import { readFileSync } from 'node:fs';
+import { DEFAULT_LITE_APP_IDS, MAINNET_CHAIN_ID, type LiteAppIds } from '@hiveio/lite-account';
+import { z } from 'zod';
+
+/**
+ * Service configuration, read from the environment (LITE_GATEWAY_*). Pool keys come from a
+ * JSON file (LITE_GATEWAY_KEYS_FILE, see keys.example.json) or, for a one-account
+ * deployment, from LITE_GATEWAY_GATE_ACCOUNT + LITE_GATEWAY_GATE_POSTING_WIF. Only POSTING
+ * keys: comment and custom_json are posting-authority operations. The active key needed for
+ * graduation (account_create) is a later phase with its own custody.
+ */
+const HEX64 = /^[0-9a-fA-F]{64}$/;
+/** custom_json ids: 1..32 chars (HIVE_CUSTOM_OP_ID_MAX_LENGTH); keep them identifier-like. */
+const APP_ID = /^[a-z0-9_-]{1,32}$/;
+const ACCOUNT = /^[a-z][a-z0-9.-]{2,15}$/;
+
+const boolish = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
+const count = (def: number) => z.coerce.number().int().nonnegative().default(def);
+
+const envSchema = z.object({
+  LITE_GATEWAY_HOST: z.string().default('::'),
+  LITE_GATEWAY_PORT: z.coerce.number().int().min(1).max(65535).default(3000),
+  /** Where clients reach this service (the OpenAPI `servers` entry); the haf_api_node path by default. */
+  LITE_GATEWAY_PUBLIC_URL: z.string().default('/lite-gateway-api'),
+  LITE_GATEWAY_DB_URL: z.string().min(1),
+  LITE_GATEWAY_HIVE_API: z.string().url().default('https://api.hive.blog'),
+  LITE_GATEWAY_CHAIN_ID: z.string().regex(HEX64).default(MAINNET_CHAIN_ID),
+  LITE_GATEWAY_ACCOUNT_APP: z.string().regex(APP_ID).default(DEFAULT_LITE_APP_IDS.account),
+  LITE_GATEWAY_POSTS_APP: z.string().regex(APP_ID).default(DEFAULT_LITE_APP_IDS.posts),
+  LITE_GATEWAY_KEYS_FILE: z.string().min(1).optional(),
+  LITE_GATEWAY_GATE_ACCOUNT: z.string().regex(ACCOUNT).optional(),
+  LITE_GATEWAY_GATE_POSTING_WIF: z.string().min(1).optional(),
+  LITE_GATEWAY_MAX_EXPIRATION_MIN: count(60),
+  LITE_GATEWAY_MAX_BODY_BYTES: count(64 * 1024),
+  /** hived: HIVE_MIN_ROOT_COMMENT_INTERVAL = 5 min, HIVE_MIN_REPLY_INTERVAL_HF20 = 3 s, per author. */
+  LITE_GATEWAY_ROOT_INTERVAL_S: count(300),
+  LITE_GATEWAY_REPLY_INTERVAL_S: count(3),
+  /** How long a reply waits for its gateway's slot before answering pool_busy. */
+  LITE_GATEWAY_CLAIM_WAIT_MS: count(4000),
+  LITE_GATEWAY_QUOTA_ROOT_PER_DAY: count(3),
+  LITE_GATEWAY_QUOTA_REPLIES_PER_DAY: count(60),
+  LITE_GATEWAY_CAPTCHA: z.enum(['none', 'turnstile']).default('none'),
+  LITE_GATEWAY_TURNSTILE_SECRET: z.string().min(1).optional(),
+  /** Edits/deletes need lite_posts per-version attestation (plan §1.4); off until that lands. */
+  LITE_GATEWAY_ENABLE_EDITS: boolish.default('false'),
+  LITE_GATEWAY_LOG_LEVEL: z.string().default('info')
+});
+
+const keysFileSchema = z.object({
+  accounts: z
+    .array(
+      z.object({
+        account: z.string().regex(ACCOUNT),
+        posting_wif: z.string().min(1),
+        pool: z.string().min(1).default('default')
+      })
+    )
+    .min(1)
+});
+
+export type GateKey = { account: string; postingWif: string; pool: string };
+export type CaptchaProvider = 'none' | 'turnstile';
+
+export type GatewayConfig = {
+  host: string;
+  port: number;
+  publicUrl: string;
+  dbUrl: string;
+  hiveApi: string;
+  chainId: string;
+  apps: LiteAppIds;
+  gates: GateKey[];
+  maxExpirationMinutes: number;
+  maxBodyBytes: number;
+  rootIntervalS: number;
+  replyIntervalS: number;
+  claimWaitMs: number;
+  quota: { rootPerDay: number; repliesPerDay: number };
+  captcha: { provider: CaptchaProvider; turnstileSecret?: string };
+  enableEdits: boolean;
+  logLevel: string;
+};
+
+type Env = z.infer<typeof envSchema>;
+
+function loadGates(env: Env, readFile: (path: string) => string): GateKey[] {
+  let gates: GateKey[];
+  if (env.LITE_GATEWAY_KEYS_FILE) {
+    const parsed = keysFileSchema.parse(JSON.parse(readFile(env.LITE_GATEWAY_KEYS_FILE)));
+    gates = parsed.accounts.map((a) => ({ account: a.account, postingWif: a.posting_wif, pool: a.pool }));
+  } else if (env.LITE_GATEWAY_GATE_ACCOUNT && env.LITE_GATEWAY_GATE_POSTING_WIF) {
+    gates = [
+      { account: env.LITE_GATEWAY_GATE_ACCOUNT, postingWif: env.LITE_GATEWAY_GATE_POSTING_WIF, pool: 'default' }
+    ];
+  } else {
+    throw new Error(
+      'lite-gateway: set LITE_GATEWAY_KEYS_FILE or LITE_GATEWAY_GATE_ACCOUNT + LITE_GATEWAY_GATE_POSTING_WIF'
+    );
+  }
+  const names = new Set<string>();
+  for (const g of gates) {
+    if (names.has(g.account)) throw new Error(`lite-gateway: account ${g.account} is listed twice`);
+    names.add(g.account);
+  }
+  return gates;
+}
+
+export function loadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  readFile: (path: string) => string = (p) => readFileSync(p, 'utf8')
+): GatewayConfig {
+  const parsed = envSchema.safeParse(env);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new Error(`lite-gateway: bad configuration: ${issue?.path.join('.') ?? '?'}: ${issue?.message ?? 'invalid'}`);
+  }
+  const e = parsed.data;
+  if (e.LITE_GATEWAY_CAPTCHA === 'turnstile' && !e.LITE_GATEWAY_TURNSTILE_SECRET) {
+    throw new Error('lite-gateway: LITE_GATEWAY_CAPTCHA=turnstile needs LITE_GATEWAY_TURNSTILE_SECRET');
+  }
+  const captcha: GatewayConfig['captcha'] = { provider: e.LITE_GATEWAY_CAPTCHA };
+  if (e.LITE_GATEWAY_TURNSTILE_SECRET) captcha.turnstileSecret = e.LITE_GATEWAY_TURNSTILE_SECRET;
+  return {
+    host: e.LITE_GATEWAY_HOST,
+    port: e.LITE_GATEWAY_PORT,
+    publicUrl: e.LITE_GATEWAY_PUBLIC_URL,
+    dbUrl: e.LITE_GATEWAY_DB_URL,
+    hiveApi: e.LITE_GATEWAY_HIVE_API,
+    chainId: e.LITE_GATEWAY_CHAIN_ID,
+    apps: { account: e.LITE_GATEWAY_ACCOUNT_APP, posts: e.LITE_GATEWAY_POSTS_APP },
+    gates: loadGates(e, readFile),
+    maxExpirationMinutes: e.LITE_GATEWAY_MAX_EXPIRATION_MIN,
+    maxBodyBytes: e.LITE_GATEWAY_MAX_BODY_BYTES,
+    rootIntervalS: e.LITE_GATEWAY_ROOT_INTERVAL_S,
+    replyIntervalS: e.LITE_GATEWAY_REPLY_INTERVAL_S,
+    claimWaitMs: e.LITE_GATEWAY_CLAIM_WAIT_MS,
+    quota: { rootPerDay: e.LITE_GATEWAY_QUOTA_ROOT_PER_DAY, repliesPerDay: e.LITE_GATEWAY_QUOTA_REPLIES_PER_DAY },
+    captcha,
+    enableEdits: e.LITE_GATEWAY_ENABLE_EDITS,
+    logLevel: e.LITE_GATEWAY_LOG_LEVEL
+  };
+}

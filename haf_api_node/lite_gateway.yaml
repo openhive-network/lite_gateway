@@ -1,0 +1,75 @@
+# Compose include for haf_api_node (copy next to the other *.yaml and add it to compose.yml's
+# `include:` list). See docs/haf_api_node.md for the caddy / varnish / haproxy lines.
+#
+# Prerequisites in the same stack: the l2_framework, lite_account and lite_posts apps
+# installed (their own compose entries are not written yet; until then install them by hand
+# and drop the lite-posts-install dependency below).
+services:
+  lite-gateway-install:
+    image: ${LITE_GATEWAY_IMAGE:-${HIVE_API_NODE_REGISTRY:-registry.hive.blog}/lite_gateway}:${LITE_GATEWAY_VERSION:-${HIVE_API_NODE_VERSION}}
+    profiles:
+      - lite-gateway
+    environment:
+      POSTGRES_URL: postgresql://haf_admin@haf/haf_block_log
+    command:
+      - install_app
+    networks:
+      haf-network:
+    depends_on:
+      haf:
+        condition: service_healthy
+  lite-gateway-uninstall:
+    image: ${LITE_GATEWAY_IMAGE:-${HIVE_API_NODE_REGISTRY:-registry.hive.blog}/lite_gateway}:${LITE_GATEWAY_VERSION:-${HIVE_API_NODE_VERSION}}
+    profiles:
+      - lite-gateway-uninstall
+    environment:
+      POSTGRES_URL: postgresql://haf_admin@haf/haf_block_log
+    command:
+      - uninstall_app
+    networks:
+      haf-network:
+    depends_on:
+      haf:
+        condition: service_healthy
+  lite-gateway:
+    image: ${LITE_GATEWAY_IMAGE:-${HIVE_API_NODE_REGISTRY:-registry.hive.blog}/lite_gateway}:${LITE_GATEWAY_VERSION:-${HIVE_API_NODE_VERSION}}
+    profiles:
+      - lite-gateway
+    labels:
+      # for Swagger UI
+      - 'io.hive.swagger.url=/lite-gateway-api/'
+      - 'io.hive.swagger.name=Lite Gateway API'
+      - 'io.hive.swagger.order=9'
+      - 'io.hive.healthcheck.port=7016'
+    environment:
+      LITE_GATEWAY_DB_URL: postgresql://lite_gateway_owner@pgbouncer:6432/haf_block_log?application_name=lite_gateway
+      LITE_GATEWAY_HIVE_API: ${LITE_GATEWAY_HIVE_API:-http://haf:8091}
+      LITE_GATEWAY_CHAIN_ID: ${LITE_GATEWAY_CHAIN_ID:-beeab0de00000000000000000000000000000000000000000000000000000000}
+      LITE_GATEWAY_ACCOUNT_APP: ${LITE_GATEWAY_ACCOUNT_APP:-lite_account}
+      LITE_GATEWAY_POSTS_APP: ${LITE_GATEWAY_POSTS_APP:-lite_posts}
+      LITE_GATEWAY_KEYS_FILE: /run/secrets/lite_gateway_keys
+      LITE_GATEWAY_PUBLIC_URL: /lite-gateway-api
+      LITE_GATEWAY_CAPTCHA: ${LITE_GATEWAY_CAPTCHA:-none}
+      LITE_GATEWAY_TURNSTILE_SECRET: ${LITE_GATEWAY_TURNSTILE_SECRET:-}
+      LITE_GATEWAY_ENABLE_EDITS: ${LITE_GATEWAY_ENABLE_EDITS:-false}
+      LITE_GATEWAY_LOG_LEVEL: ${LITE_GATEWAY_LOG_LEVEL:-info}
+    secrets:
+      - lite_gateway_keys
+    networks:
+      haf-network:
+    healthcheck:
+      test: ['CMD-SHELL', 'wget --timeout=2 -nv -t1 --spider 127.0.0.1:3000/health || exit 1']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 1m
+    depends_on:
+      lite-gateway-install:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+
+secrets:
+  # JSON file with the pool accounts' POSTING keys (see keys.example.json); never in the env.
+  lite_gateway_keys:
+    file: ${LITE_GATEWAY_KEYS_FILE:-./lite_gateway_keys.json}

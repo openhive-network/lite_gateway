@@ -1,0 +1,65 @@
+import { buildApp } from './app';
+import { createCaptcha } from './captcha';
+import { createBroadcaster } from './chain/bridge';
+import { connectChain } from './chain/hive';
+import { ensureGateRegistered } from './chain/register-gate';
+import { loadConfig, type GateKey } from './config';
+import { createDb } from './db/client';
+import { syncGateways } from './db/gateways';
+import { createLogger } from './logger';
+import type { RelayDeps } from './relay/service';
+
+async function main(): Promise<void> {
+  const cfg = loadConfig();
+  const log = createLogger(cfg.logLevel);
+  const db = createDb(cfg.dbUrl);
+  const chain = await connectChain(cfg);
+  const gates = new Map<string, GateKey>(cfg.gates.map((g) => [g.account, g]));
+
+  await syncGateways(db, cfg.gates);
+  for (const gate of cfg.gates) {
+    try {
+      const outcome = await ensureGateRegistered(db, chain, cfg.apps, cfg.chainId, gate);
+      log.info({ gate: gate.account, pool: gate.pool, outcome }, 'gate registration checked');
+    } catch (error) {
+      // Not fatal: the account can still post; its comments are indexed once register_gate lands.
+      log.error({ err: error, gate: gate.account }, 'register_gate failed; will post anyway');
+    }
+  }
+
+  const deps: RelayDeps = {
+    cfg,
+    db,
+    broadcaster: createBroadcaster(chain, cfg.apps),
+    captcha: createCaptcha(cfg),
+    log,
+    gates
+  };
+  const app = await buildApp(deps);
+  await app.listen({ host: cfg.host, port: cfg.port });
+  log.info(
+    {
+      host: cfg.host,
+      port: cfg.port,
+      chainId: cfg.chainId,
+      apps: cfg.apps,
+      gates: cfg.gates.map((g) => g.account),
+      captcha: cfg.captcha.provider
+    },
+    'lite-gateway listening'
+  );
+
+  const shutdown = async (signal: string): Promise<void> => {
+    log.info({ signal }, 'shutting down');
+    await app.close();
+    await db.end();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+main().catch((error: unknown) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exit(1);
+});
