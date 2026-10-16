@@ -26,16 +26,18 @@ GitLab CI doesn't run for AIDEV branches (`ai/*`, `session/*`, pushes to
 |---|---|
 | `unit` | `vitest run` over `packages/*/lib` and `service/test` (CI's `unit_tests`); the database integration test skips here → `unit.xml` |
 | `static` | `pnpm lint`, `pnpm format`, `pnpm typecheck` (CI's `lint`) and `shellcheck` on every `*.sh` (CI's `lint_bash_scripts`, but failing on findings) → `static.xml`, one case each |
+| `coverage` | the `unit` file set under `vitest run --coverage` (v8 provider) → `coverage.xml`, and `cobertura-coverage.xml` over `packages/lite-account/lib` and `service/src` |
 | `db` | `db/install_app.sh` into the stack's PostgreSQL, then `service/test/db.integration.test.ts` against it (CI's `test_db`) → `db.xml` |
 
 | Slot | Steps | Stack |
 |---|---|---|
 | quick | unit, static | no |
-| baseline, coverage | unit | no |
+| baseline | unit | no |
+| coverage | coverage | no |
 | full, canary | unit, static, db | yes (`test-stack.compose.yml`: postgres:17-alpine) |
 
-`static` and `system` are unbound: AIDEV runs neither for a project. `coverage` repeats
-the unit suite until the project has coverage tooling (`@vitest/coverage-v8`).
+`static` and `system` are unbound: AIDEV runs neither for a project. Coverage is
+measured only here: `pnpm test` and CI's `unit_tests` do not run it.
 
 ## The runtime image
 

@@ -10,6 +10,9 @@
 #   unit    vitest over packages/*/lib and service/test, without the db
 #           integration test (no database): unit.xml
 #   static  eslint, prettier --check, tsc (every workspace package), shellcheck: static.xml
+#   coverage
+#           the unit step's file set under v8 coverage: coverage.xml, and
+#           cobertura-coverage.xml over packages/lite-account/lib and service/src
 #   db      db/install_app.sh into the stack's PostgreSQL, then
 #           service/test/db.integration.test.ts against it: db.xml
 #
@@ -63,11 +66,27 @@ run_case() {
     return 1
 }
 
-step_unit() {
+# vitest over the unit file set, junit into $out/<name>.xml; further args go to vitest.
+vitest_unit() {
+    local name="$1"
+    shift
     # The db step owns this file; run here it would only report its cases as
     # skipped under the same test ids, hiding whether the db step ran them.
     pnpm exec vitest run --exclude service/test/db.integration.test.ts \
-        --reporter=default --reporter=junit --outputFile.junit="$out/unit.xml"
+        --reporter=default --reporter=junit --outputFile.junit="$out/$name.xml" "$@"
+}
+
+step_unit() {
+    vitest_unit unit
+}
+
+step_coverage() {
+    # The reports share $out with the other steps' junit, which a clean would delete.
+    vitest_unit coverage \
+        --coverage.enabled --coverage.provider=v8 \
+        --coverage.include='packages/lite-account/lib/**' --coverage.include='service/src/**' \
+        --coverage.reporter=text-summary --coverage.reporter=cobertura \
+        --coverage.reportsDirectory="$out" --coverage.clean=false
 }
 
 step_static() {
@@ -105,6 +124,7 @@ for step in "$@"; do
         unit) step_unit || status=1 ;;
         static) step_static || status=1 ;;
         db) step_db || status=1 ;;
+        coverage) step_coverage || status=1 ;;
         *)
             echo "unknown step: $step" >&2
             status=1

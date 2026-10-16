@@ -94,11 +94,10 @@ verification:
     adapter: command
     args: [".aidev/run-checks.sh", "canary", "unit", "static", "db"]
     artifacts: ["test-results/canary/"]
-  # The unit suite again: the project has no coverage tooling yet
-  # (@vitest/coverage-v8); preflight requires the slot bound.
+  # The unit suite under v8 coverage: junit plus cobertura-coverage.xml.
   coverage:
     adapter: command
-    args: [".aidev/run-checks.sh", "coverage", "unit"]
+    args: [".aidev/run-checks.sh", "coverage", "coverage"]
     artifacts: ["test-results/coverage/"]
     stack: false
 
