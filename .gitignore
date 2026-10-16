@@ -11,3 +11,4 @@ keys*.json
 # e2e harness scratch + report
 .e2e/
 lite_gateway_e2e_report.xml
+__pycache__/

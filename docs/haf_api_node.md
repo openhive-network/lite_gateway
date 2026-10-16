@@ -1,44 +1,26 @@
 # Running in the haf_api_node stack
 
-The service follows the pattern of `status-api` (a Node service, not PostgREST): one
-container, Swagger labels, a haproxy port for the shared healthcheck agent, a varnish route.
-`haf_api_node/lite_gateway.yaml` is the compose include. The remaining lines go into the
-stack's own files:
+The stack integration lives in haf_api_node itself (branch `efrias/lite-stack` until merged):
+compose includes `l2_framework.yaml`, `lite_account.yaml`, `lite_posts.yaml` and
+`lite_gateway.yaml` under the `lite` profile, the HAF access rules for their containers,
+the `/lite-gateway-api/` route (caddy, varnish backend on haproxy port 7017, haproxy backend
+with an httpchk on `/health`) and the variables documented in its `.env.example` under
+"Lite accounts".
 
-1. `compose.yml` → add `- lite_gateway.yaml` to `include:`.
-2. `caddy/Caddyfile.tmpl` → add `/lite-gateway-api/*` to the `@rest_apis` path matcher.
-3. `varnish/default.vcl`:
-   ```
-   backend lite_gateway { .host = "haproxy"; .port = "7016"; }
-   ...
-   } elseif (req.url ~ "^/lite-gateway-api/") {
-       set req.url = regsub(req.url, "^/lite-gateway-api/(.*)$", "/\1");
-       set req.backend_hint = lite_gateway;
-       # NO recv_cachable_post here: every POST is a write (broadcast)
-   ```
-   and `hash_data("lite-gateway-api")` in `vcl_hash`. Do not add the backend to the
-   `vcl_backend_response` Content-Range strip (it is not PostgREST).
-4. `haproxy/30-proxies.cfg`:
-   ```
-   frontend lite-gateway-in-7016
-     bind *:7016
-     option http-server-close
-     default_backend lite-gateway
+Deployment notes:
 
-   backend lite-gateway
-     balance roundrobin
-     option httpchk
-     http-check connect
-     http-check send meth GET uri /health
-     http-check expect status 200
-     server-template lite-gateway 1 lite-gateway:3000 check agent-check agent-addr haproxy-healthchecks agent-port 7016 agent-inter 10s
-   ```
-5. `healthchecks/checks/lite_gateway.sh` → `check_sync_status "lite_gateway" 60 "http://lite-gateway:3000/sync-status"`
-   (the service reports the `lite_posts` context's head block).
-6. Keys: put the pool accounts' posting keys in `lite_gateway_keys.json` next to `.env`
-   (format: `keys.example.json`) or point `LITE_GATEWAY_KEYS_FILE` at it; it is mounted as a
-   compose secret.
-7. Prerequisite apps: `l2_framework`, `lite_account`, `lite_posts` installed in the same HAF
-   (compose entries for them are not written yet; install by hand or add them first).
-
-Port 7016 is the next free one after `proxy-whitelist` (7015); adjust if the stack has moved on.
+- **HAF image**: must carry the L2 primitives (`hive.l2_transaction_digest`,
+  `hive.l2_pubkey_to_bytea`), i.e. HAF develop since haf!1014 (`HAF_IMAGE`/`HAF_VERSION`
+  overridden) until a release includes them. The extension updates in place; no replay.
+- **Framework**: `l2_framework` always syncs from genesis (L1 authorities); about an hour
+  on mainnet with its batching stages.
+- **Lite apps**: `LITE_START_BLOCK=head` on a fresh deployment or a new namespace scans
+  only from install time. A test deployment sets `LITE_ACCOUNT_APP_ID=lite_account_test`
+  and `LITE_POSTS_APP_ID=lite_posts_test` so its traffic never lands in the release
+  namespace; the gateway reads the same variables.
+- **Keys**: the pool accounts' posting keys go in `lite_gateway_keys.json` next to `.env`
+  (format: `keys.example.json`, chmod 600); it is mounted as a compose secret, never in
+  the environment.
+- **Healthcheck agent**: the gateway exposes `/sync-status` (the `lite_posts` context's
+  head block) for a future `haproxy-healthchecks` entry; the backend currently relies on
+  the httpchk only.
