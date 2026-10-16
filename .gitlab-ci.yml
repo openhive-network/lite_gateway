@@ -17,11 +17,11 @@ variables:
   # so the tag below is develop's last source commit, not necessarily its head.
   HAF_TESTNET_IMAGE: 'registry.gitlab.syncad.com/hive/haf/testnet:6f476cfd'
   HAF_COMMIT: 'develop'
-  L2_FRAMEWORK_PROJECT: 'efrias/l2_framework'
+  L2_FRAMEWORK_PROJECT: 'hive/l2_framework'
   L2_FRAMEWORK_COMMIT: 'master'
   LITE_ACCOUNT_PROJECT: 'efrias/lite_account'
   LITE_ACCOUNT_COMMIT: 'efrias/app-id-namespace'
-  LITE_POSTS_PROJECT: 'efrias/lite_posts'
+  LITE_POSTS_PROJECT: 'hive/lite_posts'
   LITE_POSTS_COMMIT: 'efrias/app-id-namespace'
 
 include:
