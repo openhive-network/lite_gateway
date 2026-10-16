@@ -59,7 +59,9 @@ def install_apps(url: str) -> None:
     for d, app_id in ((L2_FRAMEWORK_DIR, None), (LITE_ACCOUNT_DIR, LA), (LITE_POSTS_DIR, LP)):
         args = [str(d / "scripts" / "install_app.sh"), f"--postgres-url={url}"]
         if app_id is not None:
-            args.append(f"--app-id={app_id}")
+            # the lite apps start at HAF's current head (a deployment on an already-synced
+            # node does the same: no lite op can predate it); the framework syncs from genesis
+            args += [f"--app-id={app_id}", "--start-block=head"]
         subprocess.run(args, check=True)
 
 

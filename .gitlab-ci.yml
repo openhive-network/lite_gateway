@@ -3,6 +3,7 @@ stages:
   - test
   - build
   - e2e
+  - deploy
 
 variables:
   GIT_STRATEGY: fetch
@@ -29,6 +30,7 @@ include:
     ref: develop
     file:
       - '/templates/docker_image_jobs.gitlab-ci.yml'
+      - '/templates/npm_projects.gitlab-ci.yml'
 
 default:
   hooks:
@@ -183,3 +185,38 @@ test_e2e_test_namespace:
   variables:
     LITE_ACCOUNT_APP_ID: 'lite_account_test'
     LITE_POSTS_APP_ID: 'lite_posts_test'
+
+# ---------------------------------------------------------------------------
+# @hiveio/lite-account: build a tarball of packages/lite-account and publish it to this
+# project's npm registry (aggregated under the hive group registry that consumers point
+# @hiveio at). Shared templates from hive/common-ci-configuration: the version comes from
+# the newest semver git tag -- a tag pipeline publishes exactly that version as `latest`,
+# a master build publishes `<tag>-stable.<commit time>` as `stable`.
+# ---------------------------------------------------------------------------
+.lite_account_package:
+  variables:
+    SOURCE_DIR: '${CI_PROJECT_DIR}/packages/lite-account'
+    DIST_DIR: '${CI_PROJECT_DIR}/packages/lite-account/package-dist'
+    NPM_PACKAGE_SCOPE: '@hiveio'
+    NPM_PACKAGE_NAME: 'lite-account'
+  tags:
+    - public-runner-docker
+
+build_package:
+  stage: build
+  extends:
+    - .npm_build_template
+    - .lite_account_package
+  needs:
+    - lint
+    - unit_tests
+
+publish_package:
+  stage: deploy
+  extends:
+    - .npm_deploy_package_template
+    - .lite_account_package
+  needs:
+    - build_package
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "master" || $CI_COMMIT_TAG'
