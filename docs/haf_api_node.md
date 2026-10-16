@@ -3,7 +3,7 @@
 The stack integration lives in haf_api_node itself (branch `efrias/lite-stack` until merged):
 compose includes `l2_framework.yaml`, `lite_account.yaml`, `lite_posts.yaml` and
 `lite_gateway.yaml` under the `lite` profile, the HAF access rules for their containers,
-the `/lite-gateway-api/` route (caddy, varnish backend on haproxy port 7017, haproxy backend
+the `/lite-gateway-api/` route (caddy, varnish backend on haproxy port 7019, haproxy backend
 with an httpchk on `/health`) and the variables documented in its `.env.example` under
 "Lite accounts".
 
