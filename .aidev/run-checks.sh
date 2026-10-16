@@ -7,7 +7,8 @@
 #   .aidev/run-checks.sh <suite> <step>...
 #
 # Steps:
-#   unit    vitest over packages/*/lib and service/test (no database): unit.xml
+#   unit    vitest over packages/*/lib and service/test, without the db
+#           integration test (no database): unit.xml
 #   static  eslint, prettier --check, tsc (every workspace package), shellcheck: static.xml
 #   db      db/install_app.sh into the stack's PostgreSQL, then
 #           service/test/db.integration.test.ts against it: db.xml
@@ -63,7 +64,10 @@ run_case() {
 }
 
 step_unit() {
-    pnpm exec vitest run --reporter=default --reporter=junit --outputFile.junit="$out/unit.xml"
+    # The db step owns this file; run here it would only report its cases as
+    # skipped under the same test ids, hiding whether the db step ran them.
+    pnpm exec vitest run --exclude service/test/db.integration.test.ts \
+        --reporter=default --reporter=junit --outputFile.junit="$out/unit.xml"
 }
 
 step_static() {
