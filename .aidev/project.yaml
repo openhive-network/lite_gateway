@@ -28,7 +28,23 @@ branches:
 environment:
   kind: "container"
   image: "registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests@sha256:ca2d34b4c5a87e0bd4af713165586a4e55eb2708d24491db438951725a330285"
-  inputs: ["pnpm-lock.yaml"]
+  # Exactly what .aidev/runtime/build.sh's input_hash hashes; keep the two in step.
+  # `package.json#packageManager` is the one field the image uses, so script and
+  # version edits elsewhere in package.json don't demand an image.
+  inputs:
+    - "pnpm-lock.yaml"
+    - "pnpm-workspace.yaml"
+    - ".npmrc"
+    - "package.json#packageManager"
+    - ".aidev/runtime/Dockerfile"
+  # How a moved pnpm-lock.yaml is satisfied without a hand rebuild: the approved
+  # image's store (npm_config_store_dir in runtime/Dockerfile), then a fetched
+  # store, then build.sh --push (see .aidev/README.md).
+  packages:
+    lock: "pnpm-lock.yaml"
+    store: "/opt/pnpm-store"
+    install: [pnpm, install, --offline, --frozen-lockfile]
+    fetch: [pnpm, fetch]
 
 issues:
   intake_label: todo
