@@ -1,9 +1,12 @@
 /**
- * Lite-account names: the grammar the lite_account app enforces
- * (lowercase letters, digits, hyphens; 3..63 chars; no leading/trailing hyphen),
- * plus an adjective-noun-number generator so users need not pick one.
+ * Lite-account names: the grammar the lite_account app enforces is hived's own account-name
+ * grammar (`check_account_name`: 3..16 chars, dot-separated segments of at least 3 chars,
+ * each starting with a letter and ending with a letter or digit, hyphens allowed inside), so
+ * a lite name can be carried over to L1 at graduation. The app also refuses the name of an L1
+ * account that exists at registration time. Plus an adjective-noun-number generator so users
+ * need not pick one.
  */
-export const LITE_NAME_PATTERN = /^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$/;
+export const LITE_NAME_PATTERN = /^(?=.{3,16}$)[a-z][a-z0-9-]+[a-z0-9](\.[a-z][a-z0-9-]+[a-z0-9])*$/;
 export const LITE_DID_PREFIX = 'did:lite:';
 
 export function isValidLiteName(name: string): boolean {
@@ -115,6 +118,10 @@ const NOUNS = [
   'zebra'
 ];
 
+// Generated names must fit the 16-char L1 limit: adjective (<= 5) + '-' + noun (<= 6) + '-' + 3 digits.
+const SHORT_ADJECTIVES = ADJECTIVES.filter((w) => w.length <= 5);
+const SHORT_NOUNS = NOUNS.filter((w) => w.length <= 6);
+
 /** Uniform random index in [0, n); uses the platform CSPRNG. */
 function randomIndex(n: number): number {
   const buf = new Uint32Array(1);
@@ -122,11 +129,11 @@ function randomIndex(n: number): number {
   return (buf[0] ?? 0) % n;
 }
 
-/** e.g. "brave-otter-4823" — valid under LITE_NAME_PATTERN by construction. */
+/** e.g. "brave-otter-482" — valid under LITE_NAME_PATTERN (<= 16 chars) by construction. */
 export function generateLiteName(): string {
-  const adjective = ADJECTIVES[randomIndex(ADJECTIVES.length)] ?? 'brave';
-  const noun = NOUNS[randomIndex(NOUNS.length)] ?? 'otter';
-  const number = 1000 + randomIndex(9000);
+  const adjective = SHORT_ADJECTIVES[randomIndex(SHORT_ADJECTIVES.length)] ?? 'brave';
+  const noun = SHORT_NOUNS[randomIndex(SHORT_NOUNS.length)] ?? 'otter';
+  const number = 100 + randomIndex(900);
   return `${adjective}-${noun}-${number}`;
 }
 
@@ -144,7 +151,11 @@ export function isValidHiveAccountName(name: string): boolean {
   return name.split('.').every((segment) => segment.length >= 3 && L1_SEGMENT.test(segment));
 }
 
-/** A name that is valid in BOTH grammars, so it can be carried over to L1 at graduation. */
+/**
+ * A name that is valid in BOTH grammars, so it can be carried over to L1 at graduation. The
+ * lite grammar now IS the L1 grammar, so this equals isValidLiteName; kept for callers that
+ * distinguish the two concepts.
+ */
 export function isGraduatableLiteName(name: string): boolean {
   return isValidLiteName(name) && isValidHiveAccountName(name);
 }

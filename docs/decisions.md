@@ -19,16 +19,17 @@ table in the HAF repo lists the remaining open ones.
 
 ## Lite name grammar and uniqueness
 
-- Keep `did:lite:<name>`. The lite_account app's grammar today is
-  `^[a-z0-9]([a-z0-9-]{1,61}[a-z0-9])$` (3–63 chars, no dots, may start with a digit).
-- **Decision: registrable names must also be valid L1 names** (hived's
+- Keep `did:lite:<name>`.
+- **Decision (implemented 2026-10-16): registrable names must be valid L1 names** (hived's
   `check_account_name`: 3–16 chars, dot-separated segments of ≥3, letter first, letter/digit
-  last) **and must not be an existing L1 account** at registration time.
-  - The gateway enforces both now (`names/{name}/availability`, and `name_taken` on relay).
-  - The lite_account app should enforce the same as a consensus rule (grammar change +
-    `hive.<ctx>_accounts_view` lookup at the registration block) so every gateway agrees;
-    tracked as a lite_account change.
-  - The adjective-noun-number generator must be re-tuned to ≤16 chars.
+  last) **and must not be an existing L1 account** as of the registration block.
+  - The lite_account app enforces both as a consensus rule (`register_account` → `rejected`
+    receipt). The L1-existence check joins the context's fork-aware `accounts_view` with
+    the framework's block-stamped authority rows, so the answer does not depend on the block
+    range in flight (massive and live sync agree).
+  - The gateway pre-checks the same (`names/{name}/availability`, `name_taken` on relay) so a
+    user never burns a gate post on a doomed registration.
+  - The adjective-noun-number generator yields ≤16 chars (short word lists + 3 digits).
 - **Uniqueness over time is one-way only.** L1 does not know lite names, so an L1 account
   with the same name can be created _after_ the lite registration. Graduation therefore
   **may need a different name**: the flow tries the lite name first and otherwise asks the

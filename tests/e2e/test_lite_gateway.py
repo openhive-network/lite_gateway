@@ -276,6 +276,9 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path) -> None:
     assert avail["available"] is False and avail["l1_taken"] is True, avail
     rc, avail = gw.client("availability", "--name", "carol")
     assert avail["available"] is True, avail
+    # the lite grammar is hived's account-name grammar (graduation needs it): digit-first is out
+    rc, avail = gw.client("availability", "--name", "4823-otter")
+    assert avail["available"] is False and avail["l1_grammar_ok"] is False, avail
     mallory = tmp_path / "mallory.json"
     rc, taken = gw.client("reply", "--identity", str(mallory), "--name", "alice", "--parent", "initminer/base",
                           "--body", "impostor")

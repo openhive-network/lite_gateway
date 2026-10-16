@@ -190,7 +190,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['info'],
           summary: 'Can this lite name be registered here?',
           description:
-            'Checks the lite grammar, the L1 grammar (graduation needs both), the lite registry and L1 accounts.',
+            'Checks the name grammar (the lite grammar is the L1 grammar, so a lite name can graduate), the lite registry and L1 accounts.',
           parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }],
           responses: {
             '200': { description: 'ok', content: { 'application/json': { schema: ref('NameAvailability') } } }
