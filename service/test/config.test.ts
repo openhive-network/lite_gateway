@@ -40,6 +40,19 @@ describe('loadConfig', () => {
     });
     expect(() => loadConfig({ ...BASE, LITE_GATEWAY_KEYS_FILE: '/k' }, () => dup)).to.throw(/listed twice/);
   });
+  it('treats empty optional variables as unset (docker compose renders unset `${VAR:-}` as "")', () => {
+    const cfg = loadConfig({
+      ...BASE,
+      LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster',
+      LITE_GATEWAY_GATE_POSTING_WIF: '5K',
+      LITE_GATEWAY_KEYS_FILE: '',
+      LITE_GATEWAY_TURNSTILE_SECRET: '',
+      LITE_GATEWAY_LOG_LEVEL: ''
+    });
+    expect(cfg.captcha).to.deep.equal({ provider: 'none' });
+    expect(cfg.gates).to.have.length(1);
+    expect(() => loadConfig({ ...BASE, LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster', LITE_GATEWAY_GATE_POSTING_WIF: '5K', LITE_GATEWAY_CAPTCHA: 'turnstile', LITE_GATEWAY_TURNSTILE_SECRET: '' })).to.throw(/needs LITE_GATEWAY_TURNSTILE_SECRET/);
+  });
   it('refuses to start without keys, with a bad chain id, or turnstile without a secret', () => {
     expect(() => loadConfig({ ...BASE })).to.throw(/LITE_GATEWAY_KEYS_FILE/);
     expect(() =>

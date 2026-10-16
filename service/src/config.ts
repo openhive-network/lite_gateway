@@ -109,7 +109,10 @@ export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
   readFile: (path: string) => string = (p) => readFileSync(p, 'utf8')
 ): GatewayConfig {
-  const parsed = envSchema.safeParse(env);
+  // docker compose renders an unset `${VAR:-}` as an empty string; treat that as unset so
+  // optional settings fall back to their defaults instead of failing the min-length check.
+  const nonEmpty = Object.fromEntries(Object.entries(env).filter(([, v]) => v !== ''));
+  const parsed = envSchema.safeParse(nonEmpty);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     throw new Error(`lite-gateway: bad configuration: ${issue?.path.join('.') ?? '?'}: ${issue?.message ?? 'invalid'}`);
