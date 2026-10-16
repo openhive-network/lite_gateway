@@ -10,11 +10,12 @@ variables:
   GIT_CLONE_PATH: $CI_BUILDS_DIR/fetch/$CI_RUNNER_SHORT_TOKEN/$CI_CONCURRENT_ID/$CI_PROJECT_PATH
   NODE_IMAGE: 'node:22-alpine'
   # End-to-end test (scripts/run_e2e_test.sh): a testnet HAF image carrying the l2_framework
-  # crypto C functions (hive.l2_transaction_digest / l2_pubkey_to_bytea) + the checkouts of
-  # HAF (test-tools harness only) and the three apps the gateway relies on. Once the C funcs
-  # are in HAF develop, point HAF_TESTNET_IMAGE at the stock develop testnet image.
-  HAF_TESTNET_IMAGE: 'registry.gitlab.syncad.com/hive/haf/testnet:2a593f5c'
-  HAF_COMMIT: 'efrias/l2-framework'
+  # crypto C functions (hive.l2_transaction_digest / l2_pubkey_to_bytea, in HAF develop since
+  # haf!1014) + the checkouts of HAF (test-tools harness only) and the three apps the gateway
+  # relies on. HAF images are tagged by the last commit touching HAF sources (tests excluded),
+  # so the tag below is develop's last source commit, not necessarily its head.
+  HAF_TESTNET_IMAGE: 'registry.gitlab.syncad.com/hive/haf/testnet:6f476cfd'
+  HAF_COMMIT: 'develop'
   L2_FRAMEWORK_PROJECT: 'efrias/l2_framework'
   L2_FRAMEWORK_COMMIT: 'master'
   LITE_ACCOUNT_PROJECT: 'efrias/lite_account'

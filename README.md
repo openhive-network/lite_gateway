@@ -97,7 +97,7 @@ client above as the browser. It covers startup `register_gate`, a first reply th
 the identity, a second reply, a root post, `pool_busy`, name availability and `/sync-status`.
 
 ```bash
-HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:2a593f5c \
+HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:6f476cfd \
 HAF_SRC_DIR=~/src/hive/haf L2_FRAMEWORK_DIR=~/src/hive/l2_framework \
 LITE_ACCOUNT_DIR=~/src/hive/lite_account LITE_POSTS_DIR=~/src/hive/lite_posts \
 scripts/run_e2e_test.sh            # LITE_GATEWAY_IMAGE=... to test a registry image; KEEP_CONTAINER=1 to debug
