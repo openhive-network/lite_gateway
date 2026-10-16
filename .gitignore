@@ -12,3 +12,6 @@ keys*.json
 .e2e/
 lite_gateway_e2e_report.xml
 __pycache__/
+
+# AIDEV suite reports (.aidev/run-checks.sh)
+test-results/

@@ -1,0 +1,90 @@
+# Profile for hive/lite_gateway, written by `aidev project scaffold` (#13561).
+#
+# Schema reference: docs/architecture/project-profile.md
+# Onboarding procedure: the `onboard-external-project` skill.
+# Guide: docs/operations/onboarding-an-external-project.md
+#
+# The generator writes a starting point, not a governed answer: every
+# binding below is the command a maintainer said this project runs, and it
+# is reviewed and edited like any other declaration.
+version: 2
+project: lite-gateway
+
+gitlab:
+  host: "gitlab.syncad.com"
+  path: "hive/lite_gateway"
+  id: 626
+
+# AIDEV integrates into its own branch and hands it off to master by merge
+# request (`aidev handoff lite-gateway --session <name>`), as hive/denser and
+# hive/hivesense do. master is protected (Maintainers only); AIDEV never pushes it.
+# aidev/integration is protected too: this project deletes source branches on
+# merge, so merge the handoff MR keeping the source branch.
+branches:
+  integration: "aidev/integration"
+  handoff: "master"
+
+# How this project's suites execute (#13892): one kind, stated once.
+environment:
+  kind: "container"
+  image: "registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests@sha256:ca2d34b4c5a87e0bd4af713165586a4e55eb2708d24491db438951725a330285"
+  inputs: ["pnpm-lock.yaml"]
+
+issues:
+  intake_label: todo
+  taxonomy: ".aidev/labels.yaml"
+  decompose:
+    # `never` is where an external project starts: nothing marks work
+    # approved on this project's behalf until there is a track record.
+    auto_todo: never
+  # Reports about this project's work are filed against this project.
+  watcher_reports: self
+
+# The `db` step's PostgreSQL (CI's test_db): a throwaway postgres:17 the suite
+# reaches on the stack network. See .aidev/test-stack.compose.yml.
+sandbox:
+  compose: .aidev/test-stack.compose.yml
+  resource_class: light
+  services: [postgres]
+  readiness_timeout: 120
+  env:
+    LITE_GATEWAY_TEST_PG_HOST: postgres
+
+# Verification slots: `.aidev/run-checks.sh <suite> <step>...`, junit under
+# test-results/<suite>/ (see .aidev/README.md). Every suite runs in the image
+# above, offline. `static` and `system` are unbound: AIDEV runs neither for a
+# project, so the static checks are a step of quick, full and canary. The
+# end-to-end test (HAF testnet + l2_framework + lite_account + lite_posts,
+# CI's test_e2e) is not bound; CI keeps it.
+verification:
+  # ~10 s: vitest (no database), eslint, prettier, tsc, shellcheck.
+  quick:
+    adapter: command
+    args: [".aidev/run-checks.sh", "quick", "unit", "static"]
+    artifacts: ["test-results/quick/"]
+    stack: false
+  # quick, plus the schema installer and db.integration.test.ts against the stack.
+  full:
+    adapter: command
+    args: [".aidev/run-checks.sh", "full", "unit", "static", "db"]
+    artifacts: ["test-results/full/"]
+  baseline:
+    adapter: command
+    args: [".aidev/run-checks.sh", "baseline", "unit"]
+    artifacts: ["test-results/baseline/"]
+    stack: false
+  # Re-checks the merged tree on deploy/promote.
+  canary:
+    adapter: command
+    args: [".aidev/run-checks.sh", "canary", "unit", "static", "db"]
+    artifacts: ["test-results/canary/"]
+  # The unit suite again: the project has no coverage tooling yet
+  # (@vitest/coverage-v8); preflight requires the slot bound.
+  coverage:
+    adapter: command
+    args: [".aidev/run-checks.sh", "coverage", "unit"]
+    artifacts: ["test-results/coverage/"]
+    stack: false
+
+# Capability grants for target-side code. Empty until this project needs one.
+capabilities: []

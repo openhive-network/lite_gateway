@@ -24,6 +24,18 @@ variables:
   LITE_POSTS_PROJECT: 'efrias/lite_posts'
   LITE_POSTS_COMMIT: 'efrias/app-id-namespace'
 
+# Branch pipelines (the template below), except for AIDEV's branches: ai/* and session/*
+# are verified by AIDEV itself (.aidev/), and aidev/integration runs CI only when started
+# from the web or API, which `aidev handoff` does before the merge into master.
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH =~ /^(ai|session)\//
+      when: never
+    - if: $CI_COMMIT_BRANCH == "aidev/integration" && $CI_PIPELINE_SOURCE !~ /^(web|api)$/
+      when: never
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH
+
 include:
   - template: Workflows/Branch-Pipelines.gitlab-ci.yml
   - project: 'hive/common-ci-configuration'

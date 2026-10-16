@@ -2,3 +2,7 @@ dist
 node_modules
 pnpm-lock.yaml
 coverage
+
+# AIDEV: its profile/scripts follow aidev's formatting; its suites write reports here
+.aidev
+test-results
