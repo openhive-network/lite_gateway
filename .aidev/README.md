@@ -47,13 +47,39 @@ through corepack, the pnpm store of `pnpm-lock.yaml`, shellcheck and psql.
 
 ### Changing dependencies (lockfile + digest bump)
 
-The image is built from `pnpm-lock.yaml` (and `pnpm-workspace.yaml`, `.npmrc`,
-`packageManager`), so a change to any of them needs a new image in the same commit:
+The image's inputs are `environment.inputs` in `project.yaml`: `pnpm-lock.yaml`,
+`pnpm-workspace.yaml`, `.npmrc`, `package.json#packageManager` (that field only) and
+`.aidev/runtime/Dockerfile`. They must name the same files `input_hash` in
+`runtime/build.sh` hashes; a change to one list is a change to the other. AIDEV
+refuses a commit that moves an input without a matching `environment.image`
+(`*_runtime_lockstep`), and one that moves the image while no input moved.
+
+When only `pnpm-lock.yaml` moved, AIDEV's quick and full gates try, in order (the
+`packages:` declaration in `project.yaml`):
+
+1. `current_image` — `pnpm install --offline --frozen-lockfile` in the pinned image,
+   without network. If it succeeds (a workspace link, a package already in the
+   store), the suites run in that image unchanged.
+2. `package_cache` — `pnpm fetch` into a per-lockfile docker volume seeded from the
+   image's `/opt/pnpm-store`, then the offline install again; the suites run in the
+   pinned image with that store mounted read-only.
+3. rebuild — when neither answered, or another input moved (`packageManager`,
+   `pnpm-workspace.yaml`, `.npmrc`, the Dockerfile): the gate runs
+   `.aidev/runtime/build.sh --push` itself and commits the new `environment.image`,
+   provided `build.sh` is unchanged from `aidev/integration`'s.
+
+Rebuild by hand, in the same commit as the input change, when the gate cannot: the
+commit edits `runtime/build.sh` (AIDEV runs only the approved script), the lock moves
+outside AIDEV, or the rebuild is switched off on the worker:
 
 1. Run `.aidev/runtime/build.sh --push` (needs push rights on the registry). It prints
    `registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests@sha256:<digest>`, building
    and pushing only when the input-hash tag (`aidev-<hash>`) is not already there.
 2. Put that reference in `project.yaml`'s `environment.image`.
+
+`environment` (its `inputs` and `packages` included) is a protected class: AIDEV
+applies the *approved* base's declaration, so a change to it lands on
+`aidev/integration` first, with `--approve-sandbox-change`.
 
 ## Not covered by AIDEV
 
