@@ -210,6 +210,9 @@ build_package:
   needs:
     - lint
     - unit_tests
+  before_script:
+    - !reference [.npm_build_template, before_script]
+    - mkdir -p "${DIST_DIR}" # the pack step redirects into it before pnpm creates it
 
 publish_package:
   stage: deploy
