@@ -43,6 +43,7 @@ const cfg: GatewayConfig = {
   quota: { rootPerDay: 3, repliesPerDay: 60 },
   captcha: { provider: 'none' },
   enableEdits: true,
+  rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
   logLevel: 'silent'
 };
 
