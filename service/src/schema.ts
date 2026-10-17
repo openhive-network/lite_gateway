@@ -55,6 +55,8 @@ export const relayDeleteRequestSchema = z.object({
   l1_author: accountSchema,
   permlink: permlinkSchema,
   retract_tx: l2TransactionSchema,
+  /** attest_post over the tombstone content, used only if L1 refuses delete_comment. */
+  tombstone_attest_tx: l2TransactionSchema.optional(),
   client_id: z.string().max(128).optional()
 });
 

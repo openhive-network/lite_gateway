@@ -1,0 +1,23 @@
+# The service stack AIDEV starts for the slots that run the `db` step of
+# .aidev/run-checks.sh (every binding in .aidev/project.yaml without `stack: false`):
+# a throwaway PostgreSQL 17, as CI's test_db job runs it. hive.accounts_view and the
+# lite_account / lite_posts schemas are not present, so only the lite_gateway-local
+# schema and scheduler/quota SQL are exercised; the full HAF path is CI's test_e2e.
+#
+# The checks run in the runtime image (.aidev/runtime/), join this stack's network and
+# reach the database as `postgres` (LITE_GATEWAY_TEST_PG_HOST in project.yaml).
+services:
+  postgres:
+    image: postgres:17-alpine@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24
+    environment:
+      POSTGRES_DB: haf_block_log
+      POSTGRES_USER: haf_admin
+      # Test-grade: the database is throwaway and reachable only on the stack's network.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-U', 'haf_admin', '-d', 'haf_block_log']
+      interval: 2s
+      timeout: 5s
+      retries: 30

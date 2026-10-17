@@ -32,7 +32,7 @@ binding is permanent for edits and deletes.
 | POST   | `/reply` (alias `/api/lite-reply`) | relay a reply                                                                      |
 | POST   | `/post`                            | relay a root post (`parent_author` '', `parent_permlink` = community or first tag) |
 | POST   | `/edit`                            | re-post with new content + new attestation, same account and permlink              |
-| POST   | `/delete`                          | `delete_comment` + the user's signed `retract_post`                                |
+| POST   | `/delete`                          | `delete_comment` + `retract_post`; tombstone blank-edit when L1 refuses the delete |
 | GET    | `/health`                          | process / database / app schemas                                                   |
 | GET    | `/sync-status`                     | `{ last_block_num, last_block_time }` of the `lite_posts` context                  |
 
@@ -55,11 +55,21 @@ New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403)
   account's key and must have relayed that post for the same lite account.
 - Until the service resolves authority against the `lite_account` app, the edit or delete
   must be signed by the **same device key** that signed the post's attestation.
-- Edits consume the account's _reply_ interval only (hived throttles new root posts, not
-  edits). Deletes carry `retract_post` so the intent is on chain even when L1 refuses the
-  delete (replies or net-positive votes).
-- Both need `lite_posts` per-version attestation (implementation plan §1.4) to render as
-  attested; `LITE_GATEWAY_ENABLE_EDITS` stays `false` until then.
+- Edits and deletes consume the account's _reply_ interval only (hived throttles new root
+  posts, not edits). `lite_posts` treats an edit as a new version, current once the lite
+  account attests it (the edit's `attest_tx`).
+- Deletes carry `retract_post` so the intent is on chain whatever L1 does. hived refuses
+  `delete_comment` for a comment with replies, with net-positive votes, or after payout; the
+  service then falls back to ONE transaction that blank-edits the comment to the **tombstone**
+  (`tombstoneContent()` in the package: same parent, title `''`, body `[deleted]`, tags `[]`;
+  the json_metadata marker gains `deleted: true`) carrying the same `retract_post` and the
+  optional `tombstone_attest_tx`. With it, the tombstone is the lite account's current attested
+  version; without it, the tombstone is unattested gate content (non-current), the lesser path.
+  The response's `mode` is `l1_delete` or `tombstone`. Posts relayed before the gateway
+  recorded parents (migration 0002) cannot be tombstoned: their L1 refusal is returned as
+  `broadcast_failed`.
+- `LITE_GATEWAY_ENABLE_EDITS` (default `true`) is the operator kill switch: `false` answers
+  `edits_disabled` (501) on both routes.
 
 ## Through haf_api_node
 

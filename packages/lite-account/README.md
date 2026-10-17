@@ -8,7 +8,9 @@ the gateway service and by frontends such as Denser:
 - `keys` / `sign`: Hive-format secp256k1 keys and canonical recoverable signatures.
 - `ops`: builders for the L2 operations of the `lite_account` and `lite_posts` apps.
 - `names` / `permlink`: name grammars (lite and L1) and permlink minting.
-- `reply-flow` / `relay` / `relay-validate`: what the browser builds, what it sends to a gateway,
-  and the gateway's pure validation of it.
+- `reply-flow` / `relay` / `relay-validate`: what the browser builds (replies, posts, edits, deletes),
+  what it sends to a gateway, and the gateway's pure validation of it.
+- `tombstone`: the canonical content a gateway blank-edits a deleted comment to when L1 refuses
+  `delete_comment`.
 
 Published to the hive group npm registry on GitLab; frontends depend on it instead of vendoring it.

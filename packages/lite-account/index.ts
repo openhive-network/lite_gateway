@@ -8,3 +8,4 @@ export * from './lib/permlink.js';
 export * from './lib/relay.js';
 export * from './lib/reply-flow.js';
 export * from './lib/relay-validate.js';
+export * from './lib/tombstone.js';

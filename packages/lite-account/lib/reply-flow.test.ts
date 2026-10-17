@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { MAINNET_CHAIN_ID } from './digest.js';
-import { bridgedCommentMetadata } from './ops.js';
+import { l2Digest, MAINNET_CHAIN_ID } from './digest.js';
+import { bridgedCommentMetadata, type L2Transaction } from './ops.js';
 import { LiteRelayValidationError, validateLiteReply } from './relay-validate.js';
-import { buildLiteReplyRequest, createLiteIdentity } from './reply-flow.js';
+import {
+  buildLiteDeleteRequest,
+  buildLiteEditRequest,
+  buildLiteReplyRequest,
+  createLiteIdentity
+} from './reply-flow.js';
+import { recoverPublicKey } from './sign.js';
+import { LITE_TOMBSTONE_BODY, tombstoneCommentMetadata } from './tombstone.js';
 
 const OPTS = {
   gateAccount: 'gate1',
@@ -89,5 +96,86 @@ describe('lite reply flow: build → relay validation round-trip', () => {
       .to.throw(LiteRelayValidationError)
       .with.property('code', 'bad_signature');
     expect(() => validateLiteReply(request, { ...OPTS, nowMs: OPTS.nowMs + 3_600_000 })).to.throw(/expired/);
+  });
+});
+
+function signerOf(tx: L2Transaction | undefined): string {
+  if (!tx) throw new Error('missing transaction');
+  const { signatures, ...fields } = tx;
+  return recoverPublicKey(l2Digest(fields, MAINNET_CHAIN_ID), signatures[0] ?? '');
+}
+
+describe('lite edit and delete builders', () => {
+  const identity = { ...createLiteIdentity('brave-otter-4823', OPTS.nowMs), registered: true };
+  const location = {
+    identity,
+    l1Author: 'gate1',
+    permlink: 're-alice-hello-world-abc',
+    chainId: MAINNET_CHAIN_ID,
+    nowMs: OPTS.nowMs
+  };
+
+  it('edit: attests the new content for the same permlink, and the relay validation accepts it', () => {
+    const content = { ...COMMENT, body: 'Nice post! (edited)' };
+    const { request, contentHash } = buildLiteEditRequest({ ...location, content, clientId: 'c1' });
+    expect(contentHash).to.equal(l2Digest(content, MAINNET_CHAIN_ID));
+    expect(request).to.include({
+      attester: 'brave-otter-4823',
+      l1_author: 'gate1',
+      permlink: location.permlink,
+      client_id: 'c1'
+    });
+    expect(request.comment).to.deep.equal(content);
+    expect(request.attest_tx.operations).to.deep.equal([
+      {
+        method: 'attest_post',
+        args: {
+          author: 'brave-otter-4823',
+          l1_author: 'gate1',
+          permlink: location.permlink,
+          content_hash: contentHash,
+          content_alg: 'lite-comment-v1'
+        }
+      }
+    ]);
+    expect(validateLiteReply(request, OPTS)).to.deep.equal({
+      permlink: location.permlink,
+      signer: identity.postingPublicKey
+    });
+  });
+
+  it('delete: retract_post and an attestation of the tombstone, both signed by the posting key', () => {
+    const apps = { account: 'lite_account_test', posts: 'lite_posts_test' };
+    const { request } = buildLiteDeleteRequest({
+      ...location,
+      apps,
+      parentAuthor: 'alice',
+      parentPermlink: 'hello-world'
+    });
+    expect(request.retract_tx.app).to.equal('lite_posts_test');
+    expect(request.retract_tx.operations).to.deep.equal([
+      { method: 'retract_post', args: { author: 'brave-otter-4823', l1_author: 'gate1', permlink: location.permlink } }
+    ]);
+    const tombstone = {
+      parent_author: 'alice',
+      parent_permlink: 'hello-world',
+      title: '',
+      body: LITE_TOMBSTONE_BODY,
+      tags: []
+    };
+    const attest = request.tombstone_attest_tx;
+    expect(attest?.app).to.equal('lite_posts_test');
+    expect(attest?.operations[0]?.args).to.include({
+      author: 'brave-otter-4823',
+      l1_author: 'gate1',
+      permlink: location.permlink,
+      content_hash: l2Digest(tombstone, MAINNET_CHAIN_ID)
+    });
+    expect(signerOf(request.retract_tx)).to.equal(identity.postingPublicKey);
+    expect(signerOf(attest)).to.equal(identity.postingPublicKey);
+    expect(tombstoneCommentMetadata(apps, 'brave-otter-4823')).to.deep.equal({
+      tags: [],
+      lite_posts_test: { attester: 'brave-otter-4823', alg: 'lite-comment-v1', deleted: true }
+    });
   });
 });

@@ -15,7 +15,7 @@ describe('loadConfig', () => {
     expect(cfg.rootIntervalS).to.equal(300);
     expect(cfg.replyIntervalS).to.equal(3);
     expect(cfg.quota).to.deep.equal({ rootPerDay: 3, repliesPerDay: 60 });
-    expect(cfg.enableEdits).to.equal(false);
+    expect(cfg.enableEdits).to.equal(true);
     expect(cfg.captcha.provider).to.equal('none');
     expect(cfg.publicUrl).to.equal('/lite-gateway-api');
   });
@@ -27,11 +27,11 @@ describe('loadConfig', () => {
       ]
     });
     const cfg = loadConfig(
-      { ...BASE, LITE_GATEWAY_KEYS_FILE: '/keys.json', LITE_GATEWAY_ENABLE_EDITS: 'true' },
+      { ...BASE, LITE_GATEWAY_KEYS_FILE: '/keys.json', LITE_GATEWAY_ENABLE_EDITS: 'false' },
       () => file
     );
     expect(cfg.gates.map((g) => `${g.account}@${g.pool}`)).to.deep.equal(['gate-a@default', 'gate-b@trusted']);
-    expect(cfg.enableEdits).to.equal(true);
+    expect(cfg.enableEdits).to.equal(false);
     const dup = JSON.stringify({
       accounts: [
         { account: 'gate-a', posting_wif: 'A' },

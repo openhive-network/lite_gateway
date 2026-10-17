@@ -1,14 +1,17 @@
 import {
+  attestPostOp,
+  contentHash,
   generateKeyPair,
   l2Expiration,
   l2SignedFields,
   MAINNET_CHAIN_ID,
   retractPostOp,
-  signL2Transaction
+  signL2Transaction,
+  tombstoneContent
 } from '@hiveio/lite-account';
 import { describe, expect, it } from 'vitest';
 import { GatewayError } from '../src/errors';
-import { signedGateAccount, validateRetract } from '../src/relay/validate';
+import { signedGateAccount, validateRetract, validateTombstoneAttest } from '../src/relay/validate';
 
 const cfg = {
   chainId: MAINNET_CHAIN_ID,
@@ -47,6 +50,47 @@ describe('validateRetract', () => {
     expect(() => validateRetract(req, cfg, NOW + 11 * 60_000)).to.throw(/expired/);
     const unsigned = { ...req, retract_tx: { ...req.retract_tx, signatures: [] } };
     expect(() => validateRetract(unsigned, cfg, NOW)).to.throw(/exactly one signature/);
+  });
+});
+
+describe('validateTombstoneAttest', () => {
+  const key = generateKeyPair();
+  const tombstone = tombstoneContent('alice', 'hello-world');
+  const attest = (permlink: string, hash: string, wif = key.wif) =>
+    signL2Transaction(
+      l2SignedFields(
+        'lite_posts',
+        [attestPostOp({ author: 'brave-otter', l1Author: 'gate1', permlink, contentHash: hash })],
+        l2Expiration(10, NOW)
+      ),
+      MAINNET_CHAIN_ID,
+      [wif]
+    );
+  const base = {
+    attester: 'brave-otter',
+    l1_author: 'gate1',
+    permlink: 're-alice-abc',
+    retract_tx: retract('brave-otter', 'gate1', 're-alice-abc', key.wif)
+  };
+  const hash = contentHash(tombstone, MAINNET_CHAIN_ID);
+  const check = (tx: ReturnType<typeof attest> | undefined, signer = key.publicKey) =>
+    validateTombstoneAttest({ ...base, tombstone_attest_tx: tx }, tombstone, signer, cfg, NOW);
+
+  it('accepts an attestation of the tombstone by the retracting key, and its absence', () => {
+    expect(() => check(attest('re-alice-abc', hash))).not.to.throw();
+    expect(() => check(undefined)).not.to.throw();
+  });
+  it('answers invalid_request for other content, another post or another key', () => {
+    const otherContent = contentHash({ ...tombstone, body: 'not the tombstone' }, MAINNET_CHAIN_ID);
+    for (const tx of [
+      attest('re-alice-abc', otherContent),
+      attest('re-alice-other', hash),
+      attest('re-alice-abc', hash, generateKeyPair().wif)
+    ]) {
+      expect(() => check(tx))
+        .to.throw(GatewayError)
+        .with.property('code', 'invalid_request');
+    }
   });
 });
 

@@ -41,8 +41,8 @@ const envSchema = z.object({
   LITE_GATEWAY_QUOTA_REPLIES_PER_DAY: count(60),
   LITE_GATEWAY_CAPTCHA: z.enum(['none', 'turnstile']).default('none'),
   LITE_GATEWAY_TURNSTILE_SECRET: z.string().min(1).optional(),
-  /** Edits/deletes need lite_posts per-version attestation (plan §1.4); off until that lands. */
-  LITE_GATEWAY_ENABLE_EDITS: boolish.default('false'),
+  /** Operator kill switch for /edit and /delete (false answers edits_disabled). */
+  LITE_GATEWAY_ENABLE_EDITS: boolish.default('true'),
   LITE_GATEWAY_LOG_LEVEL: z.string().default('info')
 });
 
