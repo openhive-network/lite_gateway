@@ -7,6 +7,7 @@ type Window = number[];
 
 export type RateLimit = { max: number; windowMs: number };
 
+/** Defaults for LITE_GATEWAY_RATE_LIMIT_IP / _CLIENT / _WINDOW_S (config.ts). */
 export const DEFAULT_LIMITS: Record<'ip' | 'client', RateLimit> = {
   ip: { max: 20, windowMs: 10 * 60_000 },
   client: { max: 5, windowMs: 10 * 60_000 }

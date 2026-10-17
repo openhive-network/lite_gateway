@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { DEFAULT_LITE_APP_IDS, MAINNET_CHAIN_ID, type LiteAppIds } from '@hiveio/lite-account';
 import { z } from 'zod';
+import { DEFAULT_LIMITS, type RateLimit } from './rate-limit';
 
 /**
  * Service configuration, read from the environment (LITE_GATEWAY_*). Pool keys come from a
@@ -43,6 +44,14 @@ const envSchema = z.object({
   LITE_GATEWAY_TURNSTILE_SECRET: z.string().min(1).optional(),
   /** Operator kill switch for /edit and /delete (false answers edits_disabled). */
   LITE_GATEWAY_ENABLE_EDITS: boolish.default('true'),
+  /**
+   * The in-process abuse brake in front of the per-identity quota: relay requests allowed per
+   * client IP and per client_id within one sliding window (rate_limited, 429). A test or a
+   * trusted deployment raises them; the quota and the gate intervals still apply.
+   */
+  LITE_GATEWAY_RATE_LIMIT_IP: count(DEFAULT_LIMITS.ip.max),
+  LITE_GATEWAY_RATE_LIMIT_CLIENT: count(DEFAULT_LIMITS.client.max),
+  LITE_GATEWAY_RATE_LIMIT_WINDOW_S: count(DEFAULT_LIMITS.ip.windowMs / 1000),
   LITE_GATEWAY_LOG_LEVEL: z.string().default('info')
 });
 
@@ -78,6 +87,7 @@ export type GatewayConfig = {
   quota: { rootPerDay: number; repliesPerDay: number };
   captcha: { provider: CaptchaProvider; turnstileSecret?: string };
   enableEdits: boolean;
+  rateLimit: { ip: RateLimit; client: RateLimit };
   logLevel: string;
 };
 
@@ -140,6 +150,10 @@ export function loadConfig(
     quota: { rootPerDay: e.LITE_GATEWAY_QUOTA_ROOT_PER_DAY, repliesPerDay: e.LITE_GATEWAY_QUOTA_REPLIES_PER_DAY },
     captcha,
     enableEdits: e.LITE_GATEWAY_ENABLE_EDITS,
+    rateLimit: {
+      ip: { max: e.LITE_GATEWAY_RATE_LIMIT_IP, windowMs: e.LITE_GATEWAY_RATE_LIMIT_WINDOW_S * 1000 },
+      client: { max: e.LITE_GATEWAY_RATE_LIMIT_CLIENT, windowMs: e.LITE_GATEWAY_RATE_LIMIT_WINDOW_S * 1000 }
+    },
     logLevel: e.LITE_GATEWAY_LOG_LEVEL
   };
 }

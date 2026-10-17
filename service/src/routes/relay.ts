@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { ZodType } from 'zod';
 import { errorBody, GatewayError } from '../errors';
-import { DEFAULT_LIMITS, type RateLimiter } from '../rate-limit';
+import type { RateLimiter } from '../rate-limit';
 import { relayDelete, relayEdit, relayNew, type RelayDeps, type RelayOk } from '../relay/service';
 import { relayDeleteRequestSchema, relayEditRequestSchema, relayNewRequestSchema } from '../schema';
 
@@ -21,9 +21,10 @@ function relayRoute<T extends { client_id?: string }>(
     }
     const req = parsed.data;
     const ip = request.ip;
+    const limits = deps.cfg.rateLimit;
     if (
-      !limiter.allow(`ip:${ip}`, DEFAULT_LIMITS.ip) ||
-      (req.client_id && !limiter.allow(`client:${req.client_id}`, DEFAULT_LIMITS.client))
+      !limiter.allow(`ip:${ip}`, limits.ip) ||
+      (req.client_id && !limiter.allow(`client:${req.client_id}`, limits.client))
     ) {
       return reply.code(429).send({ ok: false, code: 'rate_limited', message: 'too many requests, try again later' });
     }

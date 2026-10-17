@@ -16,6 +16,10 @@ describe('loadConfig', () => {
     expect(cfg.replyIntervalS).to.equal(3);
     expect(cfg.quota).to.deep.equal({ rootPerDay: 3, repliesPerDay: 60 });
     expect(cfg.enableEdits).to.equal(true);
+    expect(cfg.rateLimit).to.deep.equal({
+      ip: { max: 20, windowMs: 600_000 },
+      client: { max: 5, windowMs: 600_000 }
+    });
     expect(cfg.captcha.provider).to.equal('none');
     expect(cfg.publicUrl).to.equal('/lite-gateway-api');
   });
@@ -27,11 +31,19 @@ describe('loadConfig', () => {
       ]
     });
     const cfg = loadConfig(
-      { ...BASE, LITE_GATEWAY_KEYS_FILE: '/keys.json', LITE_GATEWAY_ENABLE_EDITS: 'false' },
+      {
+        ...BASE,
+        LITE_GATEWAY_KEYS_FILE: '/keys.json',
+        LITE_GATEWAY_ENABLE_EDITS: 'false',
+        LITE_GATEWAY_RATE_LIMIT_IP: '200',
+        LITE_GATEWAY_RATE_LIMIT_CLIENT: '100',
+        LITE_GATEWAY_RATE_LIMIT_WINDOW_S: '60'
+      },
       () => file
     );
     expect(cfg.gates.map((g) => `${g.account}@${g.pool}`)).to.deep.equal(['gate-a@default', 'gate-b@trusted']);
     expect(cfg.enableEdits).to.equal(false);
+    expect(cfg.rateLimit).to.deep.equal({ ip: { max: 200, windowMs: 60_000 }, client: { max: 100, windowMs: 60_000 } });
     const dup = JSON.stringify({
       accounts: [
         { account: 'gate-a', posting_wif: 'A' },

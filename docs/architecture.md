@@ -53,8 +53,9 @@ database (the installer tolerates their absence; `/health` reports `degraded`).
   the attestation.
 - The gate accounts' **posting** keys are the only secrets; they can post and vote as the
   gate but not move funds.
-- Abuse brakes: in-process IP/client rate limit, per-identity daily quota, bans
-  (`identities.banned_at`, set by an operator for now), CAPTCHA at registration.
+- Abuse brakes: in-process IP/client rate limit (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT` /
+  `_WINDOW_S`), per-identity daily quota, bans (`identities.banned_at`, set by an operator
+  for now), CAPTCHA at registration.
 
 ## Testing
 

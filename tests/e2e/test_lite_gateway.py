@@ -231,6 +231,10 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
         "LITE_GATEWAY_POSTS_APP": LP,
         "LITE_GATEWAY_KEYS_FILE": str(keys_file),
         "LITE_GATEWAY_CAPTCHA": "none",
+        # one client identity makes every relay call here; the default brake (5 per client per
+        # 10 min) would answer rate_limited from the sixth call on
+        "LITE_GATEWAY_RATE_LIMIT_IP": "1000",
+        "LITE_GATEWAY_RATE_LIMIT_CLIENT": "1000",
         "LITE_GATEWAY_LOG_LEVEL": "debug",
     }
     gw = Gateway(tmp_path, env, tmp_path / "gateway.log")
