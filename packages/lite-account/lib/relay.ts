@@ -21,6 +21,29 @@ export type LiteReplyRequest = {
   client_id?: string;
 };
 
+/** Edit of a bridged comment (POST /edit): same gate and permlink, new content, new attestation. */
+export type LiteEditRequest = {
+  attester: string;
+  l1_author: string;
+  permlink: string;
+  comment: CommentContent;
+  attest_tx: L2Transaction;
+  client_id?: string;
+};
+
+/**
+ * Delete of a bridged comment (POST /delete): the lite account's retract_post, and its
+ * attestation of the tombstone content the gate blank-edits to when L1 refuses delete_comment.
+ */
+export type LiteDeleteRequest = {
+  attester: string;
+  l1_author: string;
+  permlink: string;
+  retract_tx: L2Transaction;
+  tombstone_attest_tx?: L2Transaction;
+  client_id?: string;
+};
+
 export type LiteReplyErrorCode =
   | 'invalid_request'
   | 'content_mismatch'
@@ -30,9 +53,14 @@ export type LiteReplyErrorCode =
   | 'broadcast_failed'
   | 'relay_unavailable';
 
-export type LiteReplyResponse =
-  | { ok: true; trx_id: string; l1_author: string; permlink: string }
-  | { ok: false; code: LiteReplyErrorCode; message: string };
+type LiteRelayFailure = { ok: false; code: LiteReplyErrorCode; message: string };
+export type LiteRelayOk = { ok: true; trx_id: string; l1_author: string; permlink: string };
+
+export type LiteReplyResponse = LiteRelayOk | LiteRelayFailure;
+
+/** `l1_delete`: the gate's delete_comment landed; `tombstone`: L1 refused it and the gate blank-edited instead. */
+export type LiteDeleteMode = 'l1_delete' | 'tombstone';
+export type LiteDeleteResponse = (LiteRelayOk & { mode: LiteDeleteMode }) | LiteRelayFailure;
 
 export class LiteRelayError extends Error {
   constructor(
@@ -44,15 +72,15 @@ export class LiteRelayError extends Error {
   }
 }
 
-function isReplyResponse(value: unknown): value is LiteReplyResponse {
+function isRelayResponse<R extends LiteRelayOk>(value: unknown): value is R | LiteRelayFailure {
   return typeof value === 'object' && value !== null && 'ok' in value;
 }
 
-/** POST the request to the relay; resolves with the on-chain location or throws LiteRelayError. */
-export async function postLiteReply(
-  endpoint: string,
-  request: LiteReplyRequest
-): Promise<Extract<LiteReplyResponse, { ok: true }>> {
+function isRelayFailure<R extends LiteRelayOk>(value: R | LiteRelayFailure): value is LiteRelayFailure {
+  return !value.ok;
+}
+
+async function postToRelay<R extends LiteRelayOk>(endpoint: string, request: unknown): Promise<R> {
   let response: Response;
   try {
     response = await fetch(endpoint, {
@@ -64,9 +92,30 @@ export async function postLiteReply(
     throw new LiteRelayError('relay_unavailable', error instanceof Error ? error.message : 'relay unreachable');
   }
   const payload: unknown = await response.json().catch(() => null);
-  if (!isReplyResponse(payload)) {
+  if (!isRelayResponse<R>(payload)) {
     throw new LiteRelayError('relay_unavailable', `unexpected relay response (HTTP ${response.status})`);
   }
-  if (!payload.ok) throw new LiteRelayError(payload.code, payload.message);
+  if (isRelayFailure(payload)) throw new LiteRelayError(payload.code, payload.message);
   return payload;
+}
+
+/** POST the request to the relay; resolves with the on-chain location or throws LiteRelayError. */
+export function postLiteReply(endpoint: string, request: LiteReplyRequest): Promise<LiteRelayOk> {
+  return postToRelay(endpoint, request);
+}
+
+/** POST an edit to the relay's `/edit`; resolves with the on-chain location or throws LiteRelayError. */
+export function postLiteEdit(endpoint: string, request: LiteEditRequest): Promise<LiteRelayOk> {
+  return postToRelay(endpoint, request);
+}
+
+/**
+ * POST a delete to the relay's `/delete`; resolves with the on-chain location and how the
+ * comment was removed (`mode`), or throws LiteRelayError.
+ */
+export function postLiteDelete(
+  endpoint: string,
+  request: LiteDeleteRequest
+): Promise<Extract<LiteDeleteResponse, { ok: true }>> {
+  return postToRelay(endpoint, request);
 }

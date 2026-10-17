@@ -1,16 +1,17 @@
-import { liteDid } from '@hiveio/lite-account';
+import { liteDid, tombstoneContent, type CommentContent } from '@hiveio/lite-account';
 import type { CaptchaVerifier } from '../captcha';
-import type { Broadcaster } from '../chain/bridge';
+import { isDeleteRefusal, type Broadcaster } from '../chain/bridge';
+import type { L2Envelope } from '../chain/hive';
 import type { GateKey, GatewayConfig } from '../config';
 import type { Db } from '../db/client';
 import { claimGateway, releaseGateway, type PostKind } from '../db/gateways';
 import { l1AccountExists, liteNameExists } from '../db/haf';
 import { consumeQuota, markRegistered, refundQuota, touchIdentity, type IdentityState } from '../db/identities';
-import { findPost, markDeleted, markEdited, recordPost } from '../db/posts';
+import { findPost, markDeleted, markEdited, recordPost, type DeleteMode, type PostRow } from '../db/posts';
 import { fail, GatewayError, shortErrorMessage } from '../errors';
 import type { Logger } from '../logger';
 import type { RelayDeleteRequest, RelayEditRequest, RelayNewRequest } from '../schema';
-import { signedGateAccount, validateEdit, validateNew, validateRetract } from './validate';
+import { signedGateAccount, validateEdit, validateNew, validateRetract, validateTombstoneAttest } from './validate';
 
 export type RelayDeps = {
   cfg: GatewayConfig;
@@ -23,6 +24,7 @@ export type RelayDeps = {
 };
 
 export type RelayOk = { ok: true; trx_id: string; l1_author: string; permlink: string };
+export type RelayDeleted = RelayOk & { mode: DeleteMode };
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -133,6 +135,8 @@ export async function relayNew(deps: RelayDeps, req: RelayNewRequest, kind: Post
     did,
     kind,
     pool: gate.pool,
+    parentAuthor: req.comment.parent_author,
+    parentPermlink: req.comment.parent_permlink,
     attestSigner: validated.signer,
     trxId
   });
@@ -141,7 +145,7 @@ export async function relayNew(deps: RelayDeps, req: RelayNewRequest, kind: Post
   return { ok: true, trx_id: trxId, l1_author: gate.account, permlink: validated.permlink };
 }
 
-async function ownedPost(deps: RelayDeps, did: string, l1Author: string, permlink: string) {
+async function ownedPost(deps: RelayDeps, did: string, l1Author: string, permlink: string): Promise<PostRow> {
   const post = await findPost(deps.db, l1Author, permlink);
   if (!post || post.deleted_at) fail('not_found', `no live bridged post at @${l1Author}/${permlink} from this gateway`);
   if (post.did !== did) fail('not_owner', 'that post belongs to another lite account');
@@ -150,12 +154,12 @@ async function ownedPost(deps: RelayDeps, did: string, l1Author: string, permlin
 
 /**
  * An edit: the gate re-posts the comment with the new content and the lite account's new
- * attestation. Needs lite_posts per-version attestation (plan §1.4) to render as attested, so
- * it stays behind LITE_GATEWAY_ENABLE_EDITS until that lands. Until authority lookups against
+ * attestation; lite_posts treats it as a new version that is current once attested.
+ * LITE_GATEWAY_ENABLE_EDITS=false turns edits and deletes off. Until authority lookups against
  * the lite_account app exist here, the edit must be signed by the key that attested the post.
  */
 export async function relayEdit(deps: RelayDeps, req: RelayEditRequest, _ip: string): Promise<RelayOk> {
-  if (!deps.cfg.enableEdits) fail('edits_disabled', 'edits are not enabled on this gateway yet');
+  if (!deps.cfg.enableEdits) fail('edits_disabled', 'edits are disabled on this gateway');
   const gate = gateFor(deps, req.l1_author);
   const did = liteDid(req.attester);
   const post = await ownedPost(deps, did, gate.account, req.permlink);
@@ -180,34 +184,84 @@ export async function relayEdit(deps: RelayDeps, req: RelayEditRequest, _ip: str
     deps.log.error({ err: error, did, gate: gate.account, permlink: req.permlink }, 'bridged edit broadcast failed');
     throw broadcastError(error);
   }
-  await markEdited(deps.db, gate.account, req.permlink, validated.signer, trxId);
+  await markEdited(deps.db, {
+    l1Author: gate.account,
+    permlink: req.permlink,
+    parentAuthor: req.comment.parent_author,
+    parentPermlink: req.comment.parent_permlink,
+    attestSigner: validated.signer,
+    trxId
+  });
   deps.log.info({ trxId, did, gate: gate.account, permlink: req.permlink }, 'bridged edit broadcast');
   return { ok: true, trx_id: trxId, l1_author: gate.account, permlink: req.permlink };
 }
 
+/** The tombstone content for a post, or undefined when the gateway did not record its parent. */
+function tombstoneFor(post: PostRow): CommentContent | undefined {
+  if (post.parent_author === null || post.parent_permlink === null) return undefined;
+  return tombstoneContent(post.parent_author, post.parent_permlink);
+}
+
 /**
- * A delete: the gate's delete_comment plus the lite account's signed retract_post, so the
- * user's intent is on chain even when L1 refuses the delete (replies or net-positive votes).
+ * Broadcast the delete; if hived refuses delete_comment (replies, net-positive votes, after
+ * payout), blank-edit the comment to the tombstone instead. The refusal is detected by trying:
+ * it costs nothing, and a pre-check would race with replies and votes arriving meanwhile.
  */
-export async function relayDelete(deps: RelayDeps, req: RelayDeleteRequest, _ip: string): Promise<RelayOk> {
-  if (!deps.cfg.enableEdits) fail('edits_disabled', 'deletes are not enabled on this gateway yet');
+async function deleteOrTombstone(
+  deps: RelayDeps,
+  gate: GateKey,
+  req: RelayDeleteRequest,
+  post: PostRow,
+  tombstone: CommentContent | undefined
+): Promise<{ trxId: string; mode: DeleteMode }> {
+  try {
+    return { trxId: await deps.broadcaster.deleteComment(gate, req.permlink, [req.retract_tx]), mode: 'l1_delete' };
+  } catch (error) {
+    if (!isDeleteRefusal(error) || !tombstone) throw error;
+    deps.log.info({ err: error, gate: gate.account, permlink: req.permlink }, 'L1 refused the delete; tombstoning');
+  }
+  const l2: L2Envelope[] = req.tombstone_attest_tx ? [req.retract_tx, req.tombstone_attest_tx] : [req.retract_tx];
+  const trxId = await deps.broadcaster.tombstoneComment(
+    gate,
+    { kind: post.kind, attester: req.attester, permlink: req.permlink, content: tombstone },
+    l2
+  );
+  return { trxId, mode: 'tombstone' };
+}
+
+/**
+ * A delete: the gate's delete_comment plus the lite account's signed retract_post. When L1
+ * refuses the delete, ONE fallback transaction re-posts the comment as the tombstone content
+ * with the same retract_post and, if the client sent it, its attestation of the tombstone
+ * (without it the tombstone is gate content the lite account never attested). Posts relayed
+ * before the gateway recorded parents cannot be tombstoned; their refusal is surfaced.
+ */
+export async function relayDelete(deps: RelayDeps, req: RelayDeleteRequest, _ip: string): Promise<RelayDeleted> {
+  if (!deps.cfg.enableEdits) fail('edits_disabled', 'deletes are disabled on this gateway');
   const gate = gateFor(deps, req.l1_author);
   const did = liteDid(req.attester);
   const post = await ownedPost(deps, did, gate.account, req.permlink);
   const signer = validateRetract(req, deps.cfg);
   if (signer !== post.attest_signer) fail('bad_signature', 'a delete must be signed by the key that attested the post');
+  // Without a recorded parent there is no tombstone, so tombstone_attest_tx goes unused.
+  const tombstone = tombstoneFor(post);
+  if (tombstone) validateTombstoneAttest(req, tombstone, signer, deps.cfg);
   await requireNotBanned(deps, did);
 
+  // One reply slot covers the whole delete: a refused delete_comment never reached a block.
   const previous = await claimWithWait(deps, gate.account, 'reply');
-  let trxId: string;
+  let result: { trxId: string; mode: DeleteMode };
   try {
-    trxId = await deps.broadcaster.deleteComment(gate, req.permlink, [req.retract_tx]);
+    result = await deleteOrTombstone(deps, gate, req, post, tombstone);
   } catch (error) {
     await releaseGateway(deps.db, gate.account, 'reply', previous);
     deps.log.error({ err: error, did, gate: gate.account, permlink: req.permlink }, 'bridged delete broadcast failed');
     throw broadcastError(error);
   }
-  await markDeleted(deps.db, gate.account, req.permlink);
-  deps.log.info({ trxId, did, gate: gate.account, permlink: req.permlink }, 'bridged delete broadcast');
-  return { ok: true, trx_id: trxId, l1_author: gate.account, permlink: req.permlink };
+  await markDeleted(deps.db, gate.account, req.permlink, result.mode);
+  deps.log.info(
+    { trxId: result.trxId, did, gate: gate.account, permlink: req.permlink, mode: result.mode },
+    'bridged delete broadcast'
+  );
+  return { ok: true, trx_id: result.trxId, l1_author: gate.account, permlink: req.permlink, mode: result.mode };
 }

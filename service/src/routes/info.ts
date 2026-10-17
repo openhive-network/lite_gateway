@@ -33,7 +33,7 @@ export function registerInfoRoutes(app: FastifyInstance, deps: RelayDeps, spec: 
         max_body_bytes: cfg.maxBodyBytes,
         max_expiration_minutes: cfg.maxExpirationMinutes
       },
-      features: { edits: cfg.enableEdits }
+      features: { edits: cfg.enableEdits, deletes: cfg.enableEdits, tombstone_deletes: cfg.enableEdits }
     };
   };
   app.get('/info', info);

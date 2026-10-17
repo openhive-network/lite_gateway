@@ -1,7 +1,7 @@
 /**
  * lite-gateway-client: a minimal command-line client for smoke-testing a gateway deployment
  * and for the e2e test. It does exactly what a browser does with @hiveio/lite-account:
- * holds a device identity (JSON file), builds a signed reply/post request, and POSTs it.
+ * holds a device identity (JSON file), builds a signed reply/post/edit/delete request, and POSTs it.
  *
  *   node dist/client.mjs info          --gateway URL
  *   node dist/client.mjs availability  --gateway URL --name NAME
@@ -9,12 +9,22 @@
  *                                      [--title T] [--tags a,b] [--pool P]
  *   node dist/client.mjs post          --gateway URL --identity FILE --name NAME --category CAT --title T --body TEXT
  *                                      [--tags a,b] [--pool P]
+ *   node dist/client.mjs edit          --gateway URL --identity FILE --name NAME --l1-author A --permlink P
+ *                                      --parent-permlink Y [--parent-author X] --body TEXT [--title T] [--tags a,b]
+ *   node dist/client.mjs delete        --gateway URL --identity FILE --name NAME --l1-author A --permlink P
+ *                                      --parent-permlink Y [--parent-author X]
+ *
+ * edit/delete name the post's parent as it was posted: --parent-author is omitted for a root
+ * post, whose --parent-permlink is its category. delete also signs the tombstone attestation,
+ * and its output's `mode` says whether L1 deleted the comment or the gateway tombstoned it.
  *
  * Output is one JSON document on stdout; a failed relay call prints the gateway's error
  * body and exits 1. The identity file is created on first use (mode 0600) and marked
  * registered after the first accepted post.
  */
 import {
+  buildLiteDeleteRequest,
+  buildLiteEditRequest,
   buildLiteReplyRequest,
   createLiteIdentity,
   type CommentContent,
@@ -87,6 +97,7 @@ const relayOkSchema = z.object({
   l1_author: z.string(),
   permlink: z.string()
 });
+const relayDeletedSchema = relayOkSchema.extend({ mode: z.enum(['l1_delete', 'tombstone']) });
 const relayErrorSchema = z.object({ ok: z.literal(false), code: z.string(), message: z.string() });
 
 async function getJson(url: string): Promise<unknown> {
@@ -95,16 +106,17 @@ async function getJson(url: string): Promise<unknown> {
   return response.json();
 }
 
-type Relayed = z.infer<typeof relayOkSchema> | (z.infer<typeof relayErrorSchema> & { status: number });
+type RelayFailed = z.infer<typeof relayErrorSchema> & { status: number };
+type Relayed = z.infer<typeof relayOkSchema> | RelayFailed;
 
-async function postJson(url: string, body: unknown): Promise<Relayed> {
+async function postJson<T>(url: string, body: unknown, okSchema: z.ZodType<T>): Promise<T | RelayFailed> {
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(body)
   });
   const payload: unknown = await response.json();
-  const ok = relayOkSchema.safeParse(payload);
+  const ok = okSchema.safeParse(payload);
   if (ok.success) return ok.data;
   const failed = relayErrorSchema.safeParse(payload);
   if (failed.success) return { ...failed.data, status: response.status };
@@ -154,15 +166,51 @@ async function relay(kind: 'reply' | 'root', gateway: string, opts: Map<string, 
     apps: info.apps,
     clientId: `cli:${identity.postingPublicKey}` // per device identity, like a browser's id
   });
-  const result = await postJson(`${gateway}/${kind === 'reply' ? 'reply' : 'post'}`, built.request);
+  const result = await postJson(`${gateway}/${kind === 'reply' ? 'reply' : 'post'}`, built.request, relayOkSchema);
   if (result.ok && !identity.registered) saveIdentity(identityFile, { ...identity, registered: true });
   return result;
+}
+
+/** An existing post of this identity: where it is on L1, the parent it was posted under, the signing context. */
+async function existingPost(gateway: string, opts: Map<string, string>) {
+  const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
+  const info = infoSchema.parse(await getJson(`${gateway}/info`));
+  return {
+    identity,
+    l1Author: need(opts, 'l1-author'),
+    permlink: need(opts, 'permlink'),
+    parentAuthor: opts.get('parent-author') ?? '',
+    parentPermlink: need(opts, 'parent-permlink'),
+    chainId: info.chain_id,
+    apps: info.apps,
+    clientId: `cli:${identity.postingPublicKey}`
+  };
+}
+
+async function edit(gateway: string, opts: Map<string, string>): Promise<Relayed> {
+  const post = await existingPost(gateway, opts);
+  const built = buildLiteEditRequest({
+    ...post,
+    content: {
+      parent_author: post.parentAuthor,
+      parent_permlink: post.parentPermlink,
+      title: opts.get('title') ?? '',
+      body: need(opts, 'body'),
+      tags: tagsOf(opts)
+    }
+  });
+  return postJson(`${gateway}/edit`, built.request, relayOkSchema);
+}
+
+async function remove(gateway: string, opts: Map<string, string>) {
+  const built = buildLiteDeleteRequest(await existingPost(gateway, opts));
+  return postJson(`${gateway}/delete`, built.request, relayDeletedSchema);
 }
 
 async function main(argv: readonly string[]): Promise<number> {
   const { command, opts } = parseArgs(argv);
   if (command === 'help') {
-    console.log('commands: info | availability --name N | reply ... | post ...  (see source header)');
+    console.log('commands: info | availability --name N | reply | post | edit | delete ...  (see source header)');
     return 0;
   }
   const gateway = need(opts, 'gateway').replace(/\/+$/, '');
@@ -178,6 +226,13 @@ async function main(argv: readonly string[]): Promise<number> {
     case 'reply':
     case 'post': {
       const result = await relay(command === 'reply' ? 'reply' : 'root', gateway, opts);
+      output = result;
+      if (!result.ok) exitCode = 1;
+      break;
+    }
+    case 'edit':
+    case 'delete': {
+      const result = command === 'edit' ? await edit(gateway, opts) : await remove(gateway, opts);
       output = result;
       if (!result.ok) exitCode = 1;
       break;
