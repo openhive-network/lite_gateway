@@ -116,7 +116,7 @@ def http_get(url: str) -> tuple[int, dict]:
 
 
 class Gateway:
-    def __init__(self, workdir: Path, env: dict[str, str], log_path: Path):
+    def __init__(self, workdir: Path, env: dict[str, str], log_path: Path) -> None:
         self.url = f"http://127.0.0.1:{env['LITE_GATEWAY_PORT']}"
         self.log_path = log_path
         self.log = open(log_path, "w")
