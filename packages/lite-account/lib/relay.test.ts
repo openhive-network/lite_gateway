@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LiteRelayError, postLiteReply, type LiteReplyRequest } from './relay.js';
+import {
+  LiteRelayError,
+  postLiteDelete,
+  postLiteEdit,
+  postLiteReply,
+  type LiteDeleteRequest,
+  type LiteEditRequest,
+  type LiteReplyRequest
+} from './relay.js';
 
 const ENDPOINT = 'https://relay.example/api/lite-reply';
 const REQUEST: LiteReplyRequest = {
@@ -85,5 +93,60 @@ describe('postLiteReply', () => {
     expect(error).to.be.instanceOf(LiteRelayError);
     expect(error).to.be.instanceOf(Error);
     expect(error).to.have.property('name', 'LiteRelayError');
+  });
+});
+
+const EDIT: LiteEditRequest = {
+  attester: REQUEST.attester,
+  l1_author: 'gate1',
+  permlink: 're-alice-hello-world',
+  comment: { ...REQUEST.comment, body: 'edited' },
+  attest_tx: REQUEST.attest_tx
+};
+const DELETE: LiteDeleteRequest = {
+  attester: REQUEST.attester,
+  l1_author: 'gate1',
+  permlink: 're-alice-hello-world',
+  retract_tx: { ...REQUEST.attest_tx, operations: [{ method: 'retract_post', args: {} }] },
+  tombstone_attest_tx: REQUEST.attest_tx
+};
+
+describe('postLiteEdit / postLiteDelete', () => {
+  it('POST the edit as JSON and resolve with the on-chain location', async () => {
+    const success = { ok: true, trx_id: 'e1', l1_author: 'gate1', permlink: 're-alice-hello-world' };
+    const fetchSpy = stubFetch(jsonResponse(success));
+    expect(await postLiteEdit('https://relay.example/edit', EDIT)).to.deep.equal(success);
+    expect(fetchSpy).toHaveBeenCalledWith('https://relay.example/edit', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(EDIT)
+    });
+  });
+
+  it('POST the delete and resolve with the mode the gateway took', async () => {
+    const success = { ok: true, trx_id: 'd1', l1_author: 'gate1', permlink: 're-alice-hello-world', mode: 'tombstone' };
+    const fetchSpy = stubFetch(jsonResponse(success));
+    expect(await postLiteDelete('https://relay.example/delete', DELETE)).to.deep.equal(success);
+    expect(fetchSpy).toHaveBeenCalledWith('https://relay.example/delete', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(DELETE)
+    });
+  });
+
+  it("reject with the relay's error code, and map transport failures to relay_unavailable", async () => {
+    stubFetch(jsonResponse({ ok: false, code: 'bad_signature', message: 'wrong key' }, 400));
+    const refused = await rejectionOf(postLiteEdit('https://relay.example/edit', EDIT));
+    expect(refused).to.be.instanceOf(LiteRelayError);
+    expect(refused).to.include({ code: 'bad_signature', message: 'wrong key' });
+    vi.restoreAllMocks();
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new TypeError('fetch failed'));
+    const offline = await rejectionOf(postLiteDelete('https://relay.example/delete', DELETE));
+    expect(offline).to.include({ code: 'relay_unavailable', message: 'fetch failed' });
+    vi.restoreAllMocks();
+    stubFetch(new Response('<html>Bad Gateway</html>', { status: 502 }));
+    const garbled = await rejectionOf(postLiteDelete('https://relay.example/delete', DELETE));
+    expect(garbled).to.include({ code: 'relay_unavailable' });
+    expect(garbled).to.have.property('message').that.contains('HTTP 502');
   });
 });

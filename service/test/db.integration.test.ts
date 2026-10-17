@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createDb, type Db } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
 import { consumeQuota, refundQuota, touchIdentity } from '../src/db/identities';
+import { findPost, markDeleted, markEdited, recordPost } from '../src/db/posts';
 
 /**
  * Runs only against a real database with db/install_app.sh applied:
@@ -23,10 +24,12 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     await db.query(`DELETE FROM lite_gateway.gateways WHERE account LIKE 'itest-%'`);
     await db.query(`DELETE FROM lite_gateway.identities WHERE did LIKE 'did:lite:itest-%'`);
     await db.query(`DELETE FROM lite_gateway.quota_ledger WHERE did LIKE 'did:lite:itest-%'`);
+    await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author LIKE 'itest-%'`);
     await syncGateways(db, gates);
     log.info('prepared');
   });
   afterAll(async () => {
+    await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author LIKE 'itest-%'`);
     await db.query(`DELETE FROM lite_gateway.gateways WHERE account LIKE 'itest-%'`);
     await db.query(`DELETE FROM lite_gateway.quota_ledger WHERE did LIKE 'did:lite:itest-%'`);
     await db.query(`DELETE FROM lite_gateway.identities WHERE did LIKE 'did:lite:itest-%'`);
@@ -60,6 +63,36 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     await refundQuota(db, did, 'root');
     expect(await consumeQuota(db, did, 'root', 2)).to.equal(true);
     expect(await consumeQuota(db, did, 'reply', 0)).to.equal(false);
+  });
+
+  it('records a post with its parent, follows edits and records how it was deleted', async () => {
+    const post = {
+      l1Author: 'itest-gate-a',
+      permlink: 're-itest-parent',
+      did: 'did:lite:itest-user',
+      kind: 'reply' as const,
+      pool: 'itest',
+      parentAuthor: 'alice',
+      parentPermlink: 'hello',
+      attestSigner: 'STM1',
+      trxId: 't1'
+    };
+    await recordPost(db, post);
+    expect(await findPost(db, post.l1Author, post.permlink)).to.include({
+      parent_author: 'alice',
+      parent_permlink: 'hello',
+      deleted_at: null,
+      delete_mode: null
+    });
+    await markEdited(db, { ...post, attestSigner: 'STM2', trxId: 't2' });
+    expect(await findPost(db, post.l1Author, post.permlink)).to.include({ attest_signer: 'STM2', trx_id: 't2' });
+    await markDeleted(db, post.l1Author, post.permlink, 'tombstone');
+    const deleted = await findPost(db, post.l1Author, post.permlink);
+    expect(deleted?.delete_mode).to.equal('tombstone');
+    expect(deleted?.deleted_at).to.be.instanceOf(Date);
+    await expect(
+      db.query(`UPDATE lite_gateway.posts SET delete_mode = 'gone' WHERE l1_author = $1`, [post.l1Author])
+    ).rejects.toThrow(/posts_delete_mode_check/);
   });
 
   it('disables accounts whose keys are gone from the configuration', async () => {

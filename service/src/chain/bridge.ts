@@ -1,4 +1,9 @@
-import { bridgedCommentMetadata, type CommentContent, type LiteAppIds } from '@hiveio/lite-account';
+import {
+  bridgedCommentMetadata,
+  tombstoneCommentMetadata,
+  type CommentContent,
+  type LiteAppIds
+} from '@hiveio/lite-account';
 import { BlogPostOperation, ReplyOperation } from '@hiveio/wax';
 import type { GateKey } from '../config';
 import type { PostKind } from '../db/gateways';
@@ -19,39 +24,64 @@ export type Broadcaster = {
   bridgedComment(gate: GateKey, c: BridgedComment, l2: L2Envelope[]): Promise<string>;
   /** delete_comment by the gate (L1 refuses it once the comment has replies or net-positive votes). */
   deleteComment(gate: GateKey, permlink: string, l2: L2Envelope[]): Promise<string>;
+  /**
+   * The blank-edit a delete falls back to: like bridgedComment (c.content is the tombstone
+   * content), but the marker in json_metadata also says `deleted: true`.
+   */
+  tombstoneComment(gate: GateKey, c: BridgedComment, l2: L2Envelope[]): Promise<string>;
 };
 
+/** hived's delete_comment refusals (hive_evaluator_social.cpp): the comment stays, so a delete becomes a tombstone. */
+const DELETE_REFUSALS = [
+  'Cannot delete a comment with replies.',
+  'Cannot delete a comment with net positive votes.',
+  'Cannot delete comment after payout.'
+];
+
+/** Whether a broadcast failed because hived refused delete_comment (as opposed to any other failure). */
+export function isDeleteRefusal(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : '';
+  return DELETE_REFUSALS.some((refusal) => message.includes(refusal));
+}
+
 export function createBroadcaster(chain: Chain, apps: LiteAppIds): Broadcaster {
+  async function comment(
+    gate: GateKey,
+    c: BridgedComment,
+    jsonMetadata: Record<string, unknown>,
+    l2: L2Envelope[]
+  ): Promise<string> {
+    const tx = await chain.createTransaction();
+    const common = {
+      author: gate.account,
+      permlink: c.permlink,
+      title: c.content.title,
+      body: c.content.body,
+      jsonMetadata
+    };
+    if (c.kind === 'reply') {
+      tx.pushOperation(
+        new ReplyOperation({
+          ...common,
+          parentAuthor: c.content.parent_author,
+          parentPermlink: c.content.parent_permlink
+        })
+      );
+    } else {
+      tx.pushOperation(new BlogPostOperation({ ...common, category: c.content.parent_permlink }));
+    }
+    for (const t of l2) pushL2(tx, t, gate.account);
+    return broadcastSigned(chain, tx, gate.postingWif);
+  }
+
   return {
-    async bridgedComment(gate, c, l2) {
-      const tx = await chain.createTransaction();
-      const jsonMetadata = bridgedCommentMetadata(apps, c.attester, c.content.tags);
-      const common = {
-        author: gate.account,
-        permlink: c.permlink,
-        title: c.content.title,
-        body: c.content.body,
-        jsonMetadata
-      };
-      if (c.kind === 'reply') {
-        tx.pushOperation(
-          new ReplyOperation({
-            ...common,
-            parentAuthor: c.content.parent_author,
-            parentPermlink: c.content.parent_permlink
-          })
-        );
-      } else {
-        tx.pushOperation(new BlogPostOperation({ ...common, category: c.content.parent_permlink }));
-      }
-      for (const t of l2) pushL2(tx, t, gate.account);
-      return broadcastSigned(chain, tx, gate.postingWif);
-    },
+    bridgedComment: (gate, c, l2) => comment(gate, c, bridgedCommentMetadata(apps, c.attester, c.content.tags), l2),
     async deleteComment(gate, permlink, l2) {
       const tx = await chain.createTransaction();
       tx.pushOperation({ delete_comment_operation: { author: gate.account, permlink } });
       for (const t of l2) pushL2(tx, t, gate.account);
       return broadcastSigned(chain, tx, gate.postingWif);
-    }
+    },
+    tombstoneComment: (gate, c, l2) => comment(gate, c, tombstoneCommentMetadata(apps, c.attester), l2)
   };
 }

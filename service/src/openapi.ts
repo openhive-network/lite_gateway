@@ -64,6 +64,20 @@ const relayOk = {
   }
 };
 
+const relayDeleted = {
+  ...relayOk,
+  required: [...relayOk.required, 'mode'],
+  properties: {
+    ...relayOk.properties,
+    mode: {
+      type: 'string',
+      enum: ['l1_delete', 'tombstone'],
+      description:
+        "l1_delete: the gate's delete_comment landed. tombstone: L1 refused it, so the gate re-posted the comment as the tombstone content"
+    }
+  }
+};
+
 const relayError = {
   type: 'object',
   required: ['ok', 'code', 'message'],
@@ -220,7 +234,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay an edit of a bridged post',
           description:
-            'Re-posts the comment with new content and a new attestation, from the same gate account (L1 identifies a comment by author + permlink). Disabled (501) until per-version attestation exists in lite_posts.',
+            'Re-posts the comment with new content and a new attestation, from the same gate account (L1 identifies a comment by author + permlink). lite_posts treats it as a new version, current once attested. Must be signed by the key that attested the post. 501 when the operator turned edits off (LITE_GATEWAY_ENABLE_EDITS=false).',
           requestBody: jsonBody('RelayEditRequest'),
           responses: {
             ...relayResponses,
@@ -236,10 +250,11 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a delete of a bridged post',
           description:
-            "delete_comment by the gate plus the lite account's signed retract_post. L1 refuses deletes of comments with replies or net-positive votes.",
+            "delete_comment by the gate plus the lite account's signed retract_post. hived refuses to delete a comment with replies, with net-positive votes, or after payout; then the gateway falls back to ONE transaction that blank-edits the comment to the tombstone content (title '', body '[deleted]', tags [], same parent; the json_metadata marker says deleted: true) carrying the same retract_post and, if sent, tombstone_attest_tx, so the tombstone is the lite account's attested version. Without tombstone_attest_tx the tombstone lands unattested. `mode` says which path was taken. 501 when the operator turned deletes off (LITE_GATEWAY_ENABLE_EDITS=false).",
           requestBody: jsonBody('RelayDeleteRequest'),
           responses: {
             ...relayResponses,
+            '200': { description: 'broadcast', content: { 'application/json': { schema: ref('RelayDeleted') } } },
             '501': {
               description: 'deletes disabled on this gateway',
               content: { 'application/json': { schema: ref('RelayError') } }
@@ -328,10 +343,16 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
               ...ref('L2Transaction'),
               description: 'one retract_post { author, l1_author, permlink }, signed by the lite posting key'
             },
+            tombstone_attest_tx: {
+              ...ref('L2Transaction'),
+              description:
+                'optional: one attest_post for the same l1_author/permlink over the tombstone content, signed by the key that signed retract_tx; used only if L1 refuses delete_comment'
+            },
             client_id: { type: 'string', maxLength: 128 }
           }
         },
         RelayOk: relayOk,
+        RelayDeleted: relayDeleted,
         RelayError: relayError,
         Info: {
           type: 'object',
@@ -352,7 +373,17 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
                 max_expiration_minutes: { type: 'integer' }
               }
             },
-            features: { type: 'object', properties: { edits: { type: 'boolean' } } }
+            features: {
+              type: 'object',
+              properties: {
+                edits: { type: 'boolean' },
+                deletes: { type: 'boolean' },
+                tombstone_deletes: {
+                  type: 'boolean',
+                  description: 'a delete L1 refuses falls back to the attested tombstone (tombstone_attest_tx)'
+                }
+              }
+            }
           }
         },
         Gates: {

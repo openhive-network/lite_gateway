@@ -15,6 +15,13 @@ Scenarios:
   second reply  : the registered identity replies again without register_tx.
   root post     : /post makes a root post; an immediate second root post is refused by the
                   gateway with pool_busy (hived's 5-minute root interval) before reaching L1.
+  edit          : /edit re-posts a reply with new content + attestation -> lite_posts moves
+                  current_hash and the attestation stays current.
+  delete        : /delete of a root post without replies or votes -> L1 delete_comment
+                  (mode l1_delete) -> deleted_block and retracted_block.
+  tombstone     : /delete of a reply that has a reply -> hived refuses delete_comment, the
+                  gateway blank-edits it to the attested tombstone (mode tombstone) ->
+                  retracted_block, current_hash = tombstone digest, attestation current.
   availability  : /names/<n>/availability reports lite-taken and L1-taken names.
   sync-status   : the uniform haf_api_node probe follows the lite_posts context.
 
@@ -25,6 +32,7 @@ Env (set by run_e2e_test.sh):
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -108,7 +116,7 @@ def http_get(url: str) -> tuple[int, dict]:
 
 
 class Gateway:
-    def __init__(self, workdir: Path, env: dict[str, str], log_path: Path):
+    def __init__(self, workdir: Path, env: dict[str, str], log_path: Path) -> None:
         self.url = f"http://127.0.0.1:{env['LITE_GATEWAY_PORT']}"
         self.log_path = log_path
         self.log = open(log_path, "w")
@@ -157,6 +165,22 @@ class Gateway:
 # --------------------------------------------------------------------------- #
 def scalar(session, sql: str, **params):
     return session.execute(text(sql), params).scalar()
+
+
+def bridge_post(session, l1_author: str, permlink: str):
+    return session.execute(text(
+        "SELECT encode(b.current_hash, 'hex') AS current_hash, b.deleted_block, b.retracted_block, a.is_current "
+        "FROM lite_posts.bridge_posts b LEFT JOIN lite_posts.attested_posts a USING (l1_author, permlink) "
+        "WHERE b.l1_author=:a AND b.permlink=:p"), {"a": l1_author, "p": permlink}).mappings().one()
+
+
+def tombstone_digest(chain_id: str, parent_author: str, parent_permlink: str) -> str:
+    """sha256(chain_id || JCS(tombstone content)); the content is ASCII strings only, so sorted
+    compact JSON is its JCS form (packages/lite-account tombstoneContent / l2Digest)."""
+    content = {"parent_author": parent_author, "parent_permlink": parent_permlink, "title": "",
+               "body": "[deleted]", "tags": []}
+    jcs = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(bytes.fromhex(chain_id) + jcs.encode()).hexdigest()
 
 
 def attested_did(session, l1_author: str, permlink: str):
@@ -211,7 +235,7 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
     }
     gw = Gateway(tmp_path, env, tmp_path / "gateway.log")
     try:
-        _run(gw, init_node, haf_node, session, tmp_path)
+        _run(gw, init_node, haf_node, session, tmp_path, chain_id)
     except Exception:
         print("---- gateway log ----")
         print((tmp_path / "gateway.log").read_text())
@@ -220,7 +244,7 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
         gw.stop()
 
 
-def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path) -> None:
+def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: str) -> None:
     health = gw.wait_ready()
     assert health["apps"] == {"lite_account": True, "lite_posts": True}, health
     assert health["gateways"] == 1, health
@@ -288,3 +312,41 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path) -> None:
     rc, taken = gw.client("reply", "--identity", str(tmp_path / "m2.json"), "--name", "initminer",
                           "--parent", "initminer/base", "--body", "impostor")
     assert rc == 1 and taken["code"] == "name_taken", taken
+
+    # ---- edit alice's first reply: a new version, attested again -> still current ----
+    before = bridge_post(session, GATE, r1["permlink"])
+    rc, e1 = gw.client("edit", "--identity", str(alice), "--name", "alice", "--l1-author", GATE,
+                       "--permlink", r1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                       "--body", "hello again, edited", "--tags", "test")
+    assert rc == 0 and e1["ok"] is True and e1["permlink"] == r1["permlink"], e1
+    settle(init_node, haf_node)
+    after = bridge_post(session, GATE, r1["permlink"])
+    assert after["current_hash"] != before["current_hash"], (before, after)
+    assert after["is_current"] is True, after
+
+    # ---- delete the root post p1 (no replies, no votes): hived deletes it ----
+    rc, d1 = gw.client("delete", "--identity", str(alice), "--name", "alice", "--l1-author", GATE,
+                       "--permlink", p1["permlink"], "--parent-permlink", "test")
+    assert rc == 0 and d1["ok"] is True and d1["mode"] == "l1_delete", d1
+    settle(init_node, haf_node)
+    deleted = bridge_post(session, GATE, p1["permlink"])
+    assert deleted["deleted_block"] is not None and deleted["retracted_block"] is not None, deleted
+    assert scalar(session, "SELECT delete_mode FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
+                  a=GATE, p=p1["permlink"]) == "l1_delete"
+
+    # ---- reply to alice's second reply, then delete that parent: hived refuses -> tombstone ----
+    rc, child = gw.client("reply", "--identity", str(alice), "--name", "alice", "--parent", f"{GATE}/{r2['permlink']}",
+                          "--body", "a reply that keeps its parent alive")
+    assert rc == 0 and child["ok"] is True, child
+    settle(init_node, haf_node)
+    rc, d2 = gw.client("delete", "--identity", str(alice), "--name", "alice", "--l1-author", GATE,
+                       "--permlink", r2["permlink"], "--parent-author", "initminer", "--parent-permlink", "base")
+    assert rc == 0 and d2["ok"] is True and d2["mode"] == "tombstone", d2
+    settle(init_node, haf_node)
+    tombstoned = bridge_post(session, GATE, r2["permlink"])
+    assert tombstoned["retracted_block"] is not None, tombstoned
+    assert tombstoned["deleted_block"] is None, tombstoned
+    assert tombstoned["current_hash"] == tombstone_digest(chain_id, "initminer", "base"), tombstoned
+    assert tombstoned["is_current"] is True, tombstoned
+    assert scalar(session, "SELECT delete_mode FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
+                  a=GATE, p=r2["permlink"]) == "tombstone"

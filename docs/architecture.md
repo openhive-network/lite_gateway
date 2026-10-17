@@ -65,5 +65,5 @@ database (the installer tolerates their absence; `/health` reports `degraded`).
   (`scripts/run_e2e_test.sh`, mirrors `lite_posts/scripts/run_e2e_test.sh`): hived + HAF +
   the three apps + the gateway from a built image, driven by `service/src/cli/client.ts`.
   Covers startup `register_gate`, `/reply` (first post registers the identity), `/post`,
-  `pool_busy`, name availability, `/sync-status`. `/edit` and `/delete` join once they are
-  enabled (per-version attestation in lite_posts).
+  `pool_busy`, name availability, `/sync-status`, `/edit` (new attested version), `/delete`
+  through `delete_comment` and through the tombstone fallback.

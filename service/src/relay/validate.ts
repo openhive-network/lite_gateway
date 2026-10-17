@@ -1,4 +1,5 @@
 import {
+  type CommentContent,
   l2Digest,
   LiteRelayValidationError,
   recoverPublicKey,
@@ -79,4 +80,34 @@ export function validateRetract(req: RelayDeleteRequest, cfg: Cfg, nowMs = Date.
   } catch (error) {
     return fail('bad_signature', error instanceof Error ? error.message : 'unrecoverable signature');
   }
+}
+
+/**
+ * A delete's optional tombstone_attest_tx: one attest_post by the attester for this
+ * (l1_author, permlink) over the tombstone content, signed by the key that signed retract_tx.
+ * Any mismatch is invalid_request: it is an attachment to the delete, not a post of its own.
+ */
+export function validateTombstoneAttest(
+  req: RelayDeleteRequest,
+  tombstone: CommentContent,
+  retractSigner: string,
+  cfg: Cfg,
+  nowMs = Date.now()
+): void {
+  const tx = req.tombstone_attest_tx;
+  if (!tx) return;
+  let validated: ValidatedReply;
+  try {
+    validated = validateLiteReply(
+      { attester: req.attester, comment: tombstone, attest_tx: tx },
+      { gateAccount: req.l1_author, ...cfg, nowMs }
+    );
+  } catch (error) {
+    if (error instanceof LiteRelayValidationError) fail('invalid_request', `tombstone_attest_tx: ${error.message}`);
+    throw error;
+  }
+  if (validated.permlink !== req.permlink)
+    fail('invalid_request', 'tombstone_attest_tx: attest_post.permlink must equal permlink');
+  if (validated.signer !== retractSigner)
+    fail('invalid_request', 'tombstone_attest_tx must be signed by the key that signed retract_tx');
 }

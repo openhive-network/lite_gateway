@@ -32,7 +32,11 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
   throughput scales with the pool.
 - **Edits and deletes** (`POST /edit`, `POST /delete`) go to the account that posted the
   original: L1 identifies a comment by (author, permlink), so a post is bound to its gate
-  account for life. Off by default until `lite_posts` supports per-version attestation.
+  account for life. An edit is a new version the lite account attests. When hived refuses
+  `delete_comment` (replies, net-positive votes, after payout) the delete falls back to a
+  blank-edit **tombstone** (`[deleted]`, attested by the lite account when the client sends
+  `tombstone_attest_tx`); the response's `mode` says which happened. On by default;
+  `LITE_GATEWAY_ENABLE_EDITS=false` turns both off.
 - **Registration policy**: optional CAPTCHA, and a lite name must be free in both the lite
   registry and L1 accounts (`GET /names/{name}/availability`), so it can be carried over at
   graduation.

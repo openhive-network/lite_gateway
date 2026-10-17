@@ -47,10 +47,31 @@ table in the HAF repo lists the remaining open ones.
     (`wrong_gateway`). Discovery of "which service owns gate X" is an open item: the
     cheapest answer is an optional `endpoint` in `register_gate` that lite-aware frontends
     can read from `lite_posts.bridge_gates`.
-- Edits re-post with a new attestation and need `lite_posts` per-version attestation (plan
-  §1.4) before they are enabled.
-- Deletes carry a signed `retract_post` (new L2 op, lite_posts does not know it yet; the
-  framework records a failed receipt, which is harmless and auditable).
+- Edits re-post with a new attestation; `lite_posts` per-version attestation (plan §1.4)
+  makes the new version current once attested. Edits and deletes are on by default;
+  `LITE_GATEWAY_ENABLE_EDITS=false` stays as the operator kill switch.
+- Deletes carry a signed `retract_post`, which `lite_posts` records as `retracted_block`.
+
+## Deletes L1 refuses: tombstone via a trial broadcast (2026-10-17)
+
+- hived refuses `delete_comment` for a comment with replies, with net-positive votes, or
+  after payout. A lite user must still be able to remove such a post, so the gateway falls
+  back to a **blank-edit tombstone**: ONE transaction re-posting the permlink with the
+  canonical tombstone content (`tombstoneContent()`), the marker kept with `deleted: true`,
+  the same `retract_post`, and the user's `tombstone_attest_tx` so the tombstone is their
+  current attested version.
+- **The refusal is detected by a trial broadcast, not a pre-check.** A refused transaction
+  never reaches a block, so trying costs nothing (no RC, no interval slot on chain); a
+  pre-check (reading replies, votes and payout state from hived or HAF) would race with
+  replies and votes arriving between the check and the broadcast, and would still need the
+  same fallback for the case it got wrong. The service matches hived's three assertion texts
+  in the broadcast error; any other failure propagates as `broadcast_failed`. The gate's
+  reply slot is claimed once for the whole operation and given back if both fail.
+- The tombstone must keep the comment's parent (hived does not move comments), so the
+  service records each post's parent in migration 0002 (`posts.parent_author` /
+  `parent_permlink`) and validates `tombstone_attest_tx` against it. Posts relayed before
+  that migration have no recorded parent and cannot be tombstoned; their refusal is surfaced.
+- `posts.delete_mode` (`l1_delete` | `tombstone`) records which path a delete took.
 
 ## Still open
 
