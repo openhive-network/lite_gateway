@@ -31,7 +31,10 @@ const HTTP_STATUS: Record<GatewayErrorCode, number> = {
   name_taken: 409,
   captcha_required: 400,
   captcha_failed: 400,
-  edits_disabled: 501
+  edits_disabled: 501,
+  queue_not_ready: 409,
+  queue_resign_required: 409,
+  queue_expired: 410
 };
 
 export class GatewayError extends Error {

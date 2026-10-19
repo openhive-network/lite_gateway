@@ -52,6 +52,17 @@ const envSchema = z.object({
   LITE_GATEWAY_RATE_LIMIT_IP: count(DEFAULT_LIMITS.ip.max),
   LITE_GATEWAY_RATE_LIMIT_CLIENT: count(DEFAULT_LIMITS.client.max),
   LITE_GATEWAY_RATE_LIMIT_WINDOW_S: count(DEFAULT_LIMITS.ip.windowMs / 1000),
+  /**
+   * The root-post queue: a root post whose gate slot is taken waits in its pool's queue (at
+   * most DEPTH entries, 0 = never queue: pool_busy) if its estimated wait is at most MAX_WAIT_S.
+   * A reserved gate waits SIGN_WINDOW_S for the client's re-signed post; the scheduler runs
+   * every TICK_MS; finished entries are kept RETENTION_H hours.
+   */
+  LITE_GATEWAY_ROOT_QUEUE_DEPTH: count(50),
+  LITE_GATEWAY_ROOT_QUEUE_MAX_WAIT_S: count(3600),
+  LITE_GATEWAY_QUEUE_SIGN_WINDOW_S: count(120),
+  LITE_GATEWAY_QUEUE_TICK_MS: z.coerce.number().int().positive().default(5000),
+  LITE_GATEWAY_QUEUE_RETENTION_H: count(24),
   LITE_GATEWAY_LOG_LEVEL: z.string().default('info')
 });
 
@@ -88,7 +99,17 @@ export type GatewayConfig = {
   captcha: { provider: CaptchaProvider; turnstileSecret?: string };
   enableEdits: boolean;
   rateLimit: { ip: RateLimit; client: RateLimit };
+  rootQueue: RootQueueConfig;
   logLevel: string;
+};
+
+export type RootQueueConfig = {
+  /** 0 disables the queue. */
+  depth: number;
+  maxWaitS: number;
+  signWindowS: number;
+  tickMs: number;
+  retentionH: number;
 };
 
 type Env = z.infer<typeof envSchema>;
@@ -153,6 +174,13 @@ export function loadConfig(
     rateLimit: {
       ip: { max: e.LITE_GATEWAY_RATE_LIMIT_IP, windowMs: e.LITE_GATEWAY_RATE_LIMIT_WINDOW_S * 1000 },
       client: { max: e.LITE_GATEWAY_RATE_LIMIT_CLIENT, windowMs: e.LITE_GATEWAY_RATE_LIMIT_WINDOW_S * 1000 }
+    },
+    rootQueue: {
+      depth: e.LITE_GATEWAY_ROOT_QUEUE_DEPTH,
+      maxWaitS: e.LITE_GATEWAY_ROOT_QUEUE_MAX_WAIT_S,
+      signWindowS: e.LITE_GATEWAY_QUEUE_SIGN_WINDOW_S,
+      tickMs: e.LITE_GATEWAY_QUEUE_TICK_MS,
+      retentionH: e.LITE_GATEWAY_QUEUE_RETENTION_H
     },
     logLevel: e.LITE_GATEWAY_LOG_LEVEL
   };

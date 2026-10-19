@@ -7,6 +7,7 @@ import { loadConfig, type GateKey } from './config';
 import { createDb } from './db/client';
 import { syncGateways } from './db/gateways';
 import { createLogger } from './logger';
+import { startRootQueue } from './relay/queue';
 import type { RelayDeps } from './relay/service';
 
 async function main(): Promise<void> {
@@ -37,6 +38,7 @@ async function main(): Promise<void> {
   };
   const app = await buildApp(deps);
   await app.listen({ host: cfg.host, port: cfg.port });
+  const stopRootQueue = cfg.rootQueue.depth > 0 ? startRootQueue(deps) : () => undefined;
   log.info(
     {
       host: cfg.host,
@@ -44,13 +46,15 @@ async function main(): Promise<void> {
       chainId: cfg.chainId,
       apps: cfg.apps,
       gates: cfg.gates.map((g) => g.account),
-      captcha: cfg.captcha.provider
+      captcha: cfg.captcha.provider,
+      rootQueue: cfg.rootQueue
     },
     'lite-gateway listening'
   );
 
   const shutdown = async (signal: string): Promise<void> => {
     log.info({ signal }, 'shutting down');
+    stopRootQueue();
     await app.close();
     await db.end();
     process.exit(0);

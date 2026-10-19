@@ -22,6 +22,21 @@ describe('loadConfig', () => {
     });
     expect(cfg.captcha.provider).to.equal('none');
     expect(cfg.publicUrl).to.equal('/lite-gateway-api');
+    expect(cfg.rootQueue).to.deep.equal({ depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 });
+  });
+  it('reads the root-post queue settings; depth 0 turns the queue off, a zero tick is refused', () => {
+    const single = { ...BASE, LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster', LITE_GATEWAY_GATE_POSTING_WIF: '5K' };
+    const cfg = loadConfig({
+      ...single,
+      LITE_GATEWAY_ROOT_QUEUE_DEPTH: '0',
+      LITE_GATEWAY_ROOT_QUEUE_MAX_WAIT_S: '600',
+      LITE_GATEWAY_QUEUE_SIGN_WINDOW_S: '15',
+      LITE_GATEWAY_QUEUE_TICK_MS: '1000',
+      LITE_GATEWAY_QUEUE_RETENTION_H: '2'
+    });
+    expect(cfg.rootQueue).to.deep.equal({ depth: 0, maxWaitS: 600, signWindowS: 15, tickMs: 1000, retentionH: 2 });
+    expect(() => loadConfig({ ...single, LITE_GATEWAY_QUEUE_TICK_MS: '0' })).to.throw(/LITE_GATEWAY_QUEUE_TICK_MS/);
+    expect(() => loadConfig({ ...single, LITE_GATEWAY_ROOT_QUEUE_DEPTH: '-1' })).to.throw(/ROOT_QUEUE_DEPTH/);
   });
   it('reads a pool from the keys file and rejects duplicate accounts', () => {
     const file = JSON.stringify({

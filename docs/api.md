@@ -15,7 +15,8 @@ signs. The protocol is therefore:
    `gateAccount` = that account) and signs `attest_post` with its posting key.
 3. `POST /reply` or `POST /post`. The service holds the key for the named account or answers
    `wrong_gateway` (409). If that account posted too recently it waits briefly for a reply
-   slot, or answers `pool_busy` (503, `retry_after_s`) for a root slot.
+   slot; a root post is **queued** (202, see below), or refused with `pool_busy` (503,
+   `retry_after_s`) when the queue is full, the wait too long or the queue is off.
 
 Nothing in the request chooses "a gateway": the request _is_ bound to one account, and that
 binding is permanent for edits and deletes.
@@ -33,6 +34,9 @@ binding is permanent for edits and deletes.
 | POST   | `/post`                            | relay a root post (`parent_author` '', `parent_permlink` = community or first tag) |
 | POST   | `/edit`                            | re-post with new content + new attestation, same account and permlink              |
 | POST   | `/delete`                          | `delete_comment` + `retract_post`; tombstone blank-edit when L1 refuses the delete |
+| GET    | `/queue/{id}`                      | state of a queued root post                                                        |
+| POST   | `/queue/{id}/post`                 | post a `ready` queued root post (re-signed request, or `{}`)                       |
+| DELETE | `/queue/{id}`                      | cancel a queued root post                                                          |
 | GET    | `/health`                          | process / database / app schemas                                                   |
 | GET    | `/sync-status`                     | `{ last_block_num, last_block_time }` of the `lite_posts` context                  |
 
@@ -47,7 +51,30 @@ v0 codes: `invalid_request`, `content_mismatch`, `bad_signature`, `rate_limited`
 
 New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403),
 `wrong_gateway` (409), `not_owner` (403), `not_found` (404), `name_taken` (409),
-`captcha_required` / `captcha_failed` (400), `edits_disabled` (501).
+`captcha_required` / `captcha_failed` (400), `edits_disabled` (501), `queue_not_ready` (409),
+`queue_resign_required` (409), `queue_expired` (410). `queued` (202) is not an error.
+
+## Root-post queue
+
+hived allows one root post per author per 5 minutes, so with a small pool root posts queue.
+
+1. `POST /post` answers 202
+   `{ ok: false, code: 'queued', queue_id, due_at, retry_after_s, message }`. Keep `queue_id`
+   private: it is the only credential for the entry.
+2. Poll `GET /queue/{queue_id}` (every `retry_after_s`, capped): `state` is `queued`
+   (`position`, `due_at`), `ready` (`gate_account` reserved until `ready_until`), `done`
+   (`trx_id`, `l1_author`, `permlink`), `expired` or `cancelled` (`reason`:
+   `sign_window_elapsed` | `wait_exceeded` | `cancelled`). Unknown id: 404 `not_found`.
+3. When `ready`: `POST /queue/{queue_id}/post` with `{}` (the gateway reuses the queued
+   request if its attestation names `gate_account` and has more than 30 s left, else
+   `queue_resign_required`) or with the request re-signed for `gate_account` — same
+   attester, exactly the same comment. The answer is the usual `RelayOk`. A failed broadcast
+   leaves the entry ready until `ready_until`, so it can be retried once.
+4. `DELETE /queue/{queue_id}` cancels a `queued` or `ready` entry and refunds its quota.
+
+`waitForLiteQueue()` in `@hiveio/lite-account` does steps 2–3 (`postLiteRootPost()` returns
+the ticket instead of throwing). `GET /info` → `limits.root_queue: { depth, max_wait_s,
+sign_window_s }`; `depth: 0` means this gateway never queues.
 
 ## Edits and deletes
 

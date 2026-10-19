@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  cancelLiteQueued,
+  getLiteQueueEntry,
   LiteRelayError,
   postLiteDelete,
   postLiteEdit,
+  postLiteQueued,
   postLiteReply,
+  postLiteRootPost,
   type LiteDeleteRequest,
   type LiteEditRequest,
   type LiteReplyRequest
@@ -148,5 +152,84 @@ describe('postLiteEdit / postLiteDelete', () => {
     const garbled = await rejectionOf(postLiteDelete('https://relay.example/delete', DELETE));
     expect(garbled).to.include({ code: 'relay_unavailable' });
     expect(garbled).to.have.property('message').that.contains('HTTP 502');
+  });
+});
+
+const QUEUE_ID = '6f1c2c1e-2b8b-4a49-9b1f-0d3c5a7e9f10';
+const QUEUED = {
+  ok: false,
+  code: 'queued',
+  message: 'queued',
+  queue_id: QUEUE_ID,
+  due_at: '2026-10-19T12:05:00.000Z',
+  retry_after_s: 300
+};
+
+describe('postLiteRootPost', () => {
+  it('resolves with the on-chain location, or with the ticket of a queued post (202)', async () => {
+    const success = { ok: true, trx_id: 'abc', l1_author: 'gate1', permlink: 'a-root-post-abc' };
+    stubFetch(jsonResponse(success));
+    expect(await postLiteRootPost('https://relay.example/post', REQUEST)).to.deep.equal(success);
+    vi.restoreAllMocks();
+    const fetchSpy = stubFetch(jsonResponse(QUEUED, 202));
+    expect(await postLiteRootPost('https://relay.example/post', REQUEST)).to.deep.equal(QUEUED);
+    expect(fetchSpy).toHaveBeenCalledWith('https://relay.example/post', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(REQUEST)
+    });
+  });
+
+  it('rejects every other refusal; postLiteReply rejects a queued answer too', async () => {
+    stubFetch(jsonResponse({ ok: false, code: 'rate_limited', message: 'slow down' }, 429));
+    const refused = await rejectionOf(postLiteRootPost('https://relay.example/post', REQUEST));
+    expect(refused).to.be.instanceOf(LiteRelayError);
+    expect(refused).to.include({ code: 'rate_limited', message: 'slow down' });
+    vi.restoreAllMocks();
+    stubFetch(jsonResponse(QUEUED, 202));
+    expect(await rejectionOf(postLiteReply(ENDPOINT, REQUEST))).to.include({ code: 'queued' });
+  });
+});
+
+describe('queue entry calls', () => {
+  it('GET the entry under the base URL, mapping an unknown id to its error', async () => {
+    const entry = { ok: true, id: QUEUE_ID, state: 'queued', due_at: QUEUED.due_at, position: 2, retry_after_s: 60 };
+    const fetchSpy = stubFetch(jsonResponse(entry));
+    expect(await getLiteQueueEntry('https://relay.example/gw/', QUEUE_ID)).to.deep.equal(entry);
+    expect(fetchSpy).toHaveBeenCalledWith(`https://relay.example/gw/queue/${QUEUE_ID}`, undefined);
+    vi.restoreAllMocks();
+    stubFetch(jsonResponse({ ok: false, code: 'not_found', message: 'no queued root post with that id' }, 404));
+    expect(await rejectionOf(getLiteQueueEntry('https://relay.example/gw', QUEUE_ID))).to.include({
+      code: 'not_found'
+    });
+  });
+
+  it('POST a ready entry with an empty body or the re-signed request', async () => {
+    const success = { ok: true, trx_id: 'q1', l1_author: 'gate2', permlink: 'a-root-post-abc' };
+    const fetchSpy = stubFetch(jsonResponse(success));
+    expect(await postLiteQueued('https://relay.example', QUEUE_ID)).to.deep.equal(success);
+    expect(fetchSpy).toHaveBeenLastCalledWith(`https://relay.example/queue/${QUEUE_ID}/post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}'
+    });
+    fetchSpy.mockResolvedValue(jsonResponse(success));
+    await postLiteQueued('https://relay.example', QUEUE_ID, REQUEST);
+    expect(fetchSpy).toHaveBeenLastCalledWith(`https://relay.example/queue/${QUEUE_ID}/post`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(REQUEST)
+    });
+    fetchSpy.mockResolvedValue(jsonResponse({ ok: false, code: 'queue_resign_required', message: 'sign' }, 409));
+    expect(await rejectionOf(postLiteQueued('https://relay.example', QUEUE_ID))).to.include({
+      code: 'queue_resign_required'
+    });
+  });
+
+  it('DELETE to cancel, without a body', async () => {
+    const cancelled = { ok: true, id: QUEUE_ID, state: 'cancelled', due_at: QUEUED.due_at, reason: 'cancelled' };
+    const fetchSpy = stubFetch(jsonResponse(cancelled));
+    expect(await cancelLiteQueued('https://relay.example', QUEUE_ID)).to.deep.equal(cancelled);
+    expect(fetchSpy).toHaveBeenCalledWith(`https://relay.example/queue/${QUEUE_ID}`, { method: 'DELETE' });
   });
 });
