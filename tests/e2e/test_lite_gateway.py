@@ -286,6 +286,8 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     rc, p1 = gw.client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
                        "--title", "a lite root post", "--body", "root body", "--tags", "test,lite")
     assert rc == 0 and p1["ok"] is True, p1
+    assert p1["permlink"].startswith("a-lite-root-post-"), p1
+    assert r1["permlink"].startswith("re-") and r2["permlink"].startswith("re-"), (r1, r2)
     rc, p2 = gw.client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
                        "--title", "too soon", "--body", "root body 2")
     assert rc == 1 and p2["ok"] is False and p2["code"] == "pool_busy", p2
