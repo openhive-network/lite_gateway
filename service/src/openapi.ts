@@ -51,6 +51,15 @@ const commentContent = {
   }
 };
 
+const kindReadiness = {
+  type: 'object',
+  required: ['ready', 'available_in_s'],
+  properties: {
+    ready: { type: 'boolean', description: 'a gate of the pool takes this kind of post now' },
+    available_in_s: { type: ['integer', 'null'], description: 'until the next gate frees; null: no usable gate' }
+  }
+};
+
 const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
 
 const relayOk = {
@@ -394,7 +403,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
       '/health': {
         get: {
           tags: ['health'],
-          summary: 'Process, database and app-schema health',
+          summary: 'Process, database, app-schema and hived health, and per-pool posting readiness',
           responses: {
             '200': { description: 'healthy', content: { 'application/json': { schema: ref('Health') } } },
             '503': { description: 'unhealthy', content: { 'application/json': { schema: ref('Health') } } }
@@ -564,7 +573,40 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
               type: 'object',
               properties: { lite_account: { type: 'boolean' }, lite_posts: { type: 'boolean' } }
             },
-            gateways: { type: 'integer' }
+            gateways: { type: 'integer' },
+            hived: {
+              type: 'object',
+              description: 'The hived API the relay broadcasts through, probed at most every 15 s (cached)',
+              required: ['ok', 'head_block_age_s'],
+              properties: {
+                ok: { type: 'boolean' },
+                head_block_age_s: { type: ['integer', 'null'], description: 'at the last probe' },
+                stale: { type: 'boolean', description: 'head older than 60 s; reported, does not degrade status' },
+                error: { type: 'string' }
+              }
+            },
+            pools: {
+              type: 'object',
+              description: 'Posting readiness of each configured pool',
+              additionalProperties: {
+                type: 'object',
+                required: ['reply', 'root'],
+                properties: {
+                  reply: kindReadiness,
+                  root: {
+                    ...kindReadiness,
+                    required: [...kindReadiness.required, 'queue_len', 'queue_depth', 'can_queue', 'queue_wait_s'],
+                    properties: {
+                      ...kindReadiness.properties,
+                      queue_len: { type: 'integer', description: 'queued + ready entries of the root queue' },
+                      queue_depth: { type: 'integer', description: '0: this gateway never queues' },
+                      can_queue: { type: 'boolean', description: 'the root queue would take a new post now' },
+                      queue_wait_s: { type: ['integer', 'null'], description: 'estimated wait of a newly queued post' }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         SyncStatus: {

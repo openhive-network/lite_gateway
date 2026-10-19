@@ -16,6 +16,7 @@ import { buildApp } from '../src/app';
 import { noneCaptcha } from '../src/captcha';
 import type { BridgedComment, Broadcaster } from '../src/chain/bridge';
 import type { L2Envelope } from '../src/chain/hive';
+import type { HivedProbe, HivedStatus } from '../src/chain/hived-probe';
 import type { GatewayConfig } from '../src/config';
 import type { Db, Queryable } from '../src/db/client';
 import type { PostRow } from '../src/db/posts';
@@ -51,6 +52,9 @@ const cfg: GatewayConfig = {
   logLevel: 'silent'
 };
 
+const probe = (status: HivedStatus): HivedProbe => ({ status: () => status });
+const hivedUp = probe({ ok: true, head_block_age_s: 3, stale: false });
+
 const stubBroadcaster: Broadcaster = {
   bridgedComment: async () => 'trx',
   deleteComment: async () => 'trx',
@@ -71,7 +75,7 @@ function deps(overrides: Partial<RelayDeps> = {}): RelayDeps {
 
 describe('HTTP surface', () => {
   it('serves the OpenAPI document at / and documents every registered route', async () => {
-    const app = await buildApp(deps());
+    const app = await buildApp(deps(), hivedUp);
     const res = await app.inject({ method: 'GET', url: '/' });
     expect(res.statusCode).to.equal(200);
     const spec = res.json<{ paths: Record<string, unknown>; servers: { url: string }[] }>();
@@ -90,18 +94,31 @@ describe('HTTP surface', () => {
     await app.close();
   });
   it('answers the v0 info contract and the health routes', async () => {
-    const app = await buildApp(deps());
+    const app = await buildApp(deps(), hivedUp);
     const info = await app.inject({ method: 'GET', url: '/api/lite-reply' });
     expect(info.json()).to.include({ enabled: true, gate_account: 'gate1', chain_id: MAINNET_CHAIN_ID });
     const health = await app.inject({ method: 'GET', url: '/health' });
     expect(health.statusCode).to.equal(200);
     expect(health.json()).to.include({ status: 'degraded', database: true, gateways: 0 });
+    expect(health.json<{ pools: unknown }>().pools).to.deep.equal({
+      default: {
+        reply: { ready: false, available_in_s: null },
+        root: {
+          ready: false,
+          available_in_s: null,
+          queue_len: 0,
+          queue_depth: 50,
+          can_queue: false,
+          queue_wait_s: null
+        }
+      }
+    });
     const sync = await app.inject({ method: 'GET', url: '/sync-status' });
     expect(sync.statusCode).to.equal(503);
     await app.close();
   });
   it('rejects malformed relay bodies, and edits and deletes while the kill switch is off', async () => {
-    const app = await buildApp(deps({ cfg: { ...cfg, enableEdits: false } }));
+    const app = await buildApp(deps({ cfg: { ...cfg, enableEdits: false } }), hivedUp);
     const off = await app.inject({ method: 'GET', url: '/info' });
     expect(off.json<{ features: unknown }>().features).to.deep.equal({
       edits: false,
@@ -145,6 +162,106 @@ describe('HTTP surface', () => {
     expect(other.statusCode).to.equal(409);
     expect(other.json()).to.include({ code: 'wrong_gateway' });
     await app.close();
+  });
+});
+
+/**
+ * The statements /health makes, answered from one pool's state: gate1's reply and root waits
+ * (null: the pool offers no gate) and the root queue's entries.
+ */
+function healthDb(pool: { reply: number | null; root: number | null; active?: number; queued?: number }): Db {
+  const gate = {
+    account: 'gate1',
+    pool: 'default',
+    enabled: true,
+    accepts_new: true,
+    last_root_post_at: pool.root === null ? null : new Date(Date.now() - (300 - pool.root) * 1000),
+    last_reply_at: null,
+    reserved_until: null
+  };
+  const query = async <R>(text: string, params: unknown[] = []): Promise<R[]> => {
+    const rows = (r: unknown[]): R[] => (isRows<R>(r) ? r : []);
+    if (text.includes('FROM (SELECT g.account')) {
+      const wait = params[2] === true ? pool.root : pool.reply;
+      return rows(wait === null ? [] : [{ account: 'gate1', available_in_s: wait }]);
+    }
+    if (text.includes('FROM lite_gateway.root_queue WHERE pool'))
+      return rows([{ active: pool.active ?? 0, queued: pool.queued ?? 0 }]);
+    if (text.includes('FROM lite_gateway.gateways g')) return rows(pool.root === null ? [] : [gate]);
+    return [];
+  };
+  return { query, withTransaction: async (fn) => fn({ query }), end: async () => undefined };
+}
+
+describe('GET /health', () => {
+  const health = async (db: Db, hived: HivedProbe, overrides: Partial<GatewayConfig> = {}) => {
+    const app = await buildApp(deps({ db, cfg: { ...cfg, ...overrides } }), hived);
+    const res = await app.inject({ method: 'GET', url: '/health' });
+    await app.close();
+    return {
+      code: res.statusCode,
+      body: res.json<{ status: string; hived: HivedStatus; pools: Record<string, Record<string, unknown>> }>()
+    };
+  };
+
+  it('is ok while a pool takes replies, and reports the root slot and queue', async () => {
+    const { code, body } = await health(healthDb({ reply: 0, root: 212, active: 3, queued: 3 }), hivedUp);
+    expect(code).to.equal(200);
+    expect(body).to.include({ status: 'ok', database: true, gateways: 1 });
+    expect(body.hived).to.deep.equal({ ok: true, head_block_age_s: 3, stale: false });
+    expect(body.pools.default?.reply).to.deep.equal({ ready: true, available_in_s: 0 });
+    expect(body.pools.default?.root).to.include({ ready: false, available_in_s: 212, queue_len: 3, queue_depth: 50 });
+    expect(body.pools.default?.root).to.include({ can_queue: true });
+  });
+
+  it('holds a free root slot back from new posts while entries wait in the queue', async () => {
+    const waiting = await health(healthDb({ reply: 0, root: 0, active: 1, queued: 1 }), hivedUp);
+    expect(waiting.body.pools.default?.root).to.include({ ready: false, available_in_s: 0 });
+    const empty = await health(healthDb({ reply: 0, root: 0 }), hivedUp);
+    expect(empty.body.pools.default?.root).to.include({ ready: true, can_queue: true, queue_wait_s: 0 });
+  });
+
+  it('is degraded when hived does not answer, whatever the pools say', async () => {
+    const down = probe({ ok: false, head_block_age_s: null, error: 'connect ECONNREFUSED' });
+    const { code, body } = await health(healthDb({ reply: 0, root: 0 }), down);
+    expect(code).to.equal(200);
+    expect(body.status).to.equal('degraded');
+    expect(body.hived).to.include({ ok: false, error: 'connect ECONNREFUSED' });
+    expect(body.pools.default?.reply).to.include({ ready: true });
+  });
+
+  it('stays ok on a stale head', async () => {
+    const stale = probe({ ok: true, head_block_age_s: 600, stale: true });
+    expect((await health(healthDb({ reply: 0, root: 0 }), stale)).body.status).to.equal('ok');
+  });
+
+  it('is degraded when no pool takes a reply and the root queue is full', async () => {
+    const full = await health(healthDb({ reply: 2, root: 200, active: 50, queued: 50 }), hivedUp);
+    expect(full.body.status).to.equal('degraded');
+    expect(full.body.pools.default?.root).to.include({ can_queue: false, queue_wait_s: null, queue_len: 50 });
+    const off = await health(healthDb({ reply: 2, root: 200 }), hivedUp, {
+      rootQueue: { ...cfg.rootQueue, depth: 0 }
+    });
+    expect(off.body.status).to.equal('degraded');
+    const queueable = await health(healthDb({ reply: 2, root: 200 }), hivedUp);
+    expect(queueable.body.status).to.equal('ok');
+    expect(queueable.body.pools.default?.root).to.include({ can_queue: true, queue_wait_s: 200 });
+  });
+
+  it('is down (503) only when the database does not answer', async () => {
+    const broken: Db = {
+      query: async () => {
+        throw new Error('connection refused');
+      },
+      withTransaction: async () => {
+        throw new Error('connection refused');
+      },
+      end: async () => undefined
+    };
+    const { code, body } = await health(broken, hivedUp);
+    expect(code).to.equal(503);
+    expect(body).to.include({ status: 'down', database: false });
+    expect(body.pools).to.deep.equal({});
   });
 });
 
@@ -248,7 +365,7 @@ async function relayApp(post: PostRow | undefined, deleteError?: Error) {
   const db = new FakeGatewayDb();
   if (post) db.posts.set(`${post.l1_author}/${post.permlink}`, post);
   const { broadcaster, calls } = recordingBroadcaster(deleteError);
-  const app = await buildApp(deps({ db, broadcaster }));
+  const app = await buildApp(deps({ db, broadcaster }), hivedUp);
   return { app, db, calls };
 }
 
@@ -505,7 +622,7 @@ function rootRequest(expirationMinutes = 10) {
 
 async function queueApp(rootQueue: Partial<GatewayConfig['rootQueue']> = {}) {
   const db = new FakeQueueDb();
-  const app = await buildApp(deps({ db, cfg: { ...cfg, rootQueue: { ...cfg.rootQueue, ...rootQueue } } }));
+  const app = await buildApp(deps({ db, cfg: { ...cfg, rootQueue: { ...cfg.rootQueue, ...rootQueue } } }), hivedUp);
   return { app, db };
 }
 

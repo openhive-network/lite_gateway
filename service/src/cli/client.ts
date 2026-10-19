@@ -5,6 +5,7 @@
  *
  *   node dist/client.mjs info          --gateway URL
  *   node dist/client.mjs availability  --gateway URL --name NAME
+ *   node dist/client.mjs health        --gateway URL
  *   node dist/client.mjs reply         --gateway URL --identity FILE --name NAME --parent AUTHOR/PERMLINK --body TEXT
  *                                      [--title T] [--tags a,b] [--pool P]
  *   node dist/client.mjs post          --gateway URL --identity FILE --name NAME --category CAT --title T --body TEXT
@@ -26,6 +27,8 @@
  * edit/delete name the post's parent as it was posted: --parent-author is omitted for a root
  * post, whose --parent-permlink is its category. delete also signs the tombstone attestation,
  * and its output's `mode` says whether L1 deleted the comment or the gateway tombstoned it.
+ *
+ * `health` prints GET /health (also its 503 body) and exits 1 unless `status` is `ok`.
  *
  * Output is one JSON document on stdout; a failed relay call prints the gateway's error
  * body and exits 1. The identity file is created on first use (mode 0600) and marked
@@ -118,6 +121,15 @@ const relayOkSchema = z.object({
 });
 const relayDeletedSchema = relayOkSchema.extend({ mode: z.enum(['l1_delete', 'tombstone']) });
 const relayErrorSchema = z.object({ ok: z.literal(false), code: z.string(), message: z.string() });
+
+const healthSchema = z.object({ status: z.string() }).passthrough();
+
+/** GET /health; a 503 (database down) is an answer too, not a client error. */
+async function health(gateway: string) {
+  const response = await fetch(`${gateway}/health`);
+  if (!response.ok && response.status !== 503) throw new Error(`GET ${gateway}/health -> HTTP ${response.status}`);
+  return healthSchema.parse(await response.json());
+}
 
 async function getJson(url: string): Promise<unknown> {
   const response = await fetch(url);
@@ -290,7 +302,7 @@ async function main(argv: readonly string[]): Promise<number> {
   const { command, opts } = parseArgs(argv);
   if (command === 'help') {
     console.log(
-      'commands: info | availability --name N | reply | post | edit | delete | queue-status | queue-cancel ...  (see source header)'
+      'commands: info | availability --name N | health | reply | post | edit | delete | queue-status | queue-cancel ...  (see source header)'
     );
     return 0;
   }
@@ -304,6 +316,12 @@ async function main(argv: readonly string[]): Promise<number> {
     case 'availability':
       output = await getJson(`${gateway}/names/${encodeURIComponent(need(opts, 'name'))}/availability`);
       break;
+    case 'health': {
+      const result = await health(gateway);
+      output = result;
+      if (result.status !== 'ok') exitCode = 1;
+      break;
+    }
     case 'reply':
     case 'post':
     case 'queue-status':

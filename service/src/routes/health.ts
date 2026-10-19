@@ -1,19 +1,35 @@
 import type { FastifyInstance } from 'fastify';
+import type { HivedProbe } from '../chain/hived-probe';
 import { listGateways } from '../db/gateways';
 import { contextHead, LITE_POSTS_CONTEXT, relationReadable } from '../db/haf';
+import { readiness, type PoolReadiness } from '../relay/readiness';
 import type { RelayDeps } from '../relay/service';
 
-export function registerHealthRoutes(app: FastifyInstance, deps: RelayDeps): void {
+export function registerHealthRoutes(app: FastifyInstance, deps: RelayDeps, hivedProbe: HivedProbe): void {
   const { db } = deps;
 
+  /**
+   * `database`, `apps` and `gateways` are what haf_api_node's healthchecks read; `hived` and
+   * `pools` are the posting preflight (docs/api.md, "Health").
+   */
   app.get('/health', async (_request, reply) => {
+    const hived = hivedProbe.status();
     let database = false;
     let gateways = 0;
+    let pools: Record<string, PoolReadiness> = {};
     try {
       gateways = (await listGateways(db)).filter((g) => g.enabled).length;
       database = true;
     } catch (error) {
       deps.log.warn({ err: error }, 'health: database check failed');
+    }
+    if (database) {
+      try {
+        pools = await readiness(db, deps.cfg);
+      } catch (error) {
+        // Reported as no pool ready (degraded): the database answered, so this is not `down`.
+        deps.log.warn({ err: error }, 'health: pool readiness failed');
+      }
     }
     const apps = database
       ? {
@@ -21,8 +37,9 @@ export function registerHealthRoutes(app: FastifyInstance, deps: RelayDeps): voi
           lite_posts: await relationReadable(db, 'lite_posts.bridge_gates')
         }
       : { lite_account: false, lite_posts: false };
-    const status = !database ? 'down' : apps.lite_account && apps.lite_posts && gateways > 0 ? 'ok' : 'degraded';
-    return reply.code(database ? 200 : 503).send({ status, database, apps, gateways });
+    const canPost = Object.values(pools).some((p) => p.reply.ready || p.root.can_queue);
+    const status = !database ? 'down' : apps.lite_account && apps.lite_posts && hived.ok && canPost ? 'ok' : 'degraded';
+    return reply.code(database ? 200 : 503).send({ status, database, apps, gateways, hived, pools });
   });
 
   /** The uniform HAF-app shape haf_api_node's healthchecks probe; this service follows lite_posts. */
