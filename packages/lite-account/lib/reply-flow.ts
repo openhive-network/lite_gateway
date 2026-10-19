@@ -13,7 +13,17 @@ import {
   unsignedL2Transaction
 } from './ops.js';
 import { mintPermlink } from './permlink.js';
-import type { LiteDeleteRequest, LiteEditRequest, LiteReplyRequest } from './relay.js';
+import {
+  getLiteQueueEntry,
+  LiteRelayError,
+  postLiteQueued,
+  type LiteDeleteRequest,
+  type LiteEditRequest,
+  type LiteQueued,
+  type LiteQueueEntry,
+  type LiteRelayOk,
+  type LiteReplyRequest
+} from './relay.js';
 import { tombstoneContent } from './tombstone.js';
 
 /** A device-held lite identity: owner + posting keys (distinct, per spec §A.3) and its registration state. */
@@ -177,4 +187,91 @@ export function buildLiteDeleteRequest(p: BuildLiteDeleteParams): BuiltLiteDelet
   };
   if (p.clientId) request.client_id = p.clientId;
   return { request };
+}
+
+export type WaitForLiteQueueOptions = {
+  /**
+   * Sign the SAME comment again for the reserved gate: `buildLiteReplyRequest` with this
+   * `gateAccount` (the relay refuses a request whose content differs from the queued one).
+   */
+  resign: (gateAccount: string) => LiteReplyRequest | Promise<LiteReplyRequest>;
+  /** Upper bound of the polling interval in ms (default 5000); the relay's retry_after_s sets it below that. */
+  pollMs?: number;
+  signal?: AbortSignal;
+};
+
+const MIN_POLL_MS = 250;
+
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+/** Post a ready entry: the relay reuses the original attestation when it can, else the client re-signs. */
+async function postReady(
+  baseUrl: string,
+  entry: Extract<LiteQueueEntry, { state: 'ready' }>,
+  resign: WaitForLiteQueueOptions['resign']
+): Promise<LiteRelayOk> {
+  try {
+    return await postLiteQueued(baseUrl, entry.id);
+  } catch (error) {
+    if (!(error instanceof LiteRelayError) || error.code !== 'queue_resign_required') throw error;
+  }
+  return postLiteQueued(baseUrl, entry.id, await resign(entry.gate_account));
+}
+
+/**
+ * Follow a queued root post (the `LiteQueued` answer of postLiteRootPost) to its end: poll
+ * the relay, and when a gate is reserved for it, post it (re-signing through `resign` if the
+ * relay asks). Resolves with the on-chain location. Throws LiteRelayError with `reason` set
+ * when the entry expired (`queue_expired`) or was cancelled (`queue_not_ready`), and the
+ * relay's error if posting the ready entry fails twice. Rejects with the signal's reason on abort.
+ */
+export async function waitForLiteQueue(
+  baseUrl: string,
+  queued: LiteQueued,
+  opts: WaitForLiteQueueOptions
+): Promise<LiteRelayOk> {
+  const cap = opts.pollMs ?? 5000;
+  let retryAfterS = queued.retry_after_s;
+  let failedPosts = 0;
+  for (;;) {
+    await pause(Math.min(cap, Math.max(MIN_POLL_MS, retryAfterS * 1000)), opts.signal);
+    const entry = await getLiteQueueEntry(baseUrl, queued.queue_id);
+    retryAfterS = 0;
+    switch (entry.state) {
+      case 'queued':
+        retryAfterS = entry.retry_after_s;
+        break;
+      case 'done':
+        return { ok: true, trx_id: entry.trx_id, l1_author: entry.l1_author, permlink: entry.permlink };
+      case 'expired':
+        throw new LiteRelayError('queue_expired', `the queued post expired (${entry.reason})`, entry.reason);
+      case 'cancelled':
+        throw new LiteRelayError('queue_not_ready', 'the queued post was cancelled', entry.reason);
+      case 'ready':
+        try {
+          return await postReady(baseUrl, entry, opts.resign);
+        } catch (error) {
+          // queue_not_ready / queue_expired: the entry moved on; the next poll says where to.
+          if (!(error instanceof LiteRelayError)) throw error;
+          if (error.code !== 'queue_not_ready' && error.code !== 'queue_expired') {
+            failedPosts += 1;
+            if (failedPosts > 1) throw error;
+          }
+        }
+        break;
+    }
+  }
 }

@@ -51,7 +51,10 @@ export type LiteReplyErrorCode =
   | 'rate_limited'
   | 'permlink_taken'
   | 'broadcast_failed'
-  | 'relay_unavailable';
+  | 'relay_unavailable'
+  | 'queue_not_ready'
+  | 'queue_resign_required'
+  | 'queue_expired';
 
 type LiteRelayFailure = { ok: false; code: LiteReplyErrorCode; message: string };
 export type LiteRelayOk = { ok: true; trx_id: string; l1_author: string; permlink: string };
@@ -62,46 +65,116 @@ export type LiteReplyResponse = LiteRelayOk | LiteRelayFailure;
 export type LiteDeleteMode = 'l1_delete' | 'tombstone';
 export type LiteDeleteResponse = (LiteRelayOk & { mode: LiteDeleteMode }) | LiteRelayFailure;
 
+/**
+ * The relay's 202 to a root post whose gate slot was taken: the post waits in the pool's
+ * queue. `queue_id` is the ticket (keep it private: whoever holds it can post or cancel).
+ */
+export type LiteQueued = {
+  ok: false;
+  code: 'queued';
+  queue_id: string;
+  due_at: string;
+  retry_after_s: number;
+  message: string;
+};
+
+/** Why a queue entry ended without a post. */
+export type LiteQueueReason = 'sign_window_elapsed' | 'wait_exceeded' | 'cancelled';
+
+type LiteQueueEntryBase = { ok: true; id: string; due_at: string };
+
+/** GET /queue/:id. `ready`: a gate is reserved until `ready_until`; sign for `gate_account` and post. */
+export type LiteQueueEntry =
+  | (LiteQueueEntryBase & { state: 'queued'; position: number; retry_after_s: number })
+  | (LiteQueueEntryBase & { state: 'ready'; gate_account: string; ready_until: string })
+  | (LiteQueueEntryBase & { state: 'done'; trx_id: string; l1_author: string; permlink: string })
+  | (LiteQueueEntryBase & { state: 'expired' | 'cancelled'; reason: LiteQueueReason });
+
 export class LiteRelayError extends Error {
   constructor(
     public readonly code: LiteReplyErrorCode,
-    message: string
+    message: string,
+    /** Set when a queued root post ended without being posted. */
+    public readonly reason?: LiteQueueReason
   ) {
     super(message);
     this.name = 'LiteRelayError';
   }
 }
 
-function isRelayResponse<R extends LiteRelayOk>(value: unknown): value is R | LiteRelayFailure {
+function isRelayResponse<R extends { ok: true }, F extends { ok: false }>(value: unknown): value is R | F {
   return typeof value === 'object' && value !== null && 'ok' in value;
 }
 
-function isRelayFailure<R extends LiteRelayOk>(value: R | LiteRelayFailure): value is LiteRelayFailure {
-  return !value.ok;
-}
-
-async function postToRelay<R extends LiteRelayOk>(endpoint: string, request: unknown): Promise<R> {
+async function callRelay<R extends { ok: true }, F extends { ok: false } = LiteRelayFailure>(
+  url: string,
+  init?: RequestInit
+): Promise<R | F> {
   let response: Response;
   try {
-    response = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(request)
-    });
+    response = await fetch(url, init);
   } catch (error) {
     throw new LiteRelayError('relay_unavailable', error instanceof Error ? error.message : 'relay unreachable');
   }
   const payload: unknown = await response.json().catch(() => null);
-  if (!isRelayResponse<R>(payload)) {
+  if (!isRelayResponse<R, F>(payload)) {
     throw new LiteRelayError('relay_unavailable', `unexpected relay response (HTTP ${response.status})`);
   }
-  if (isRelayFailure(payload)) throw new LiteRelayError(payload.code, payload.message);
   return payload;
+}
+
+function postInit(request: unknown): RequestInit {
+  return { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) };
+}
+
+async function relayOrThrow<R extends { ok: true }>(url: string, init?: RequestInit): Promise<R> {
+  const payload = await callRelay<R>(url, init);
+  if (!payload.ok) throw new LiteRelayError(payload.code, payload.message);
+  return payload;
+}
+
+function postToRelay<R extends LiteRelayOk>(endpoint: string, request: unknown): Promise<R> {
+  return relayOrThrow(endpoint, postInit(request));
 }
 
 /** POST the request to the relay; resolves with the on-chain location or throws LiteRelayError. */
 export function postLiteReply(endpoint: string, request: LiteReplyRequest): Promise<LiteRelayOk> {
   return postToRelay(endpoint, request);
+}
+
+/**
+ * POST a root post to the relay's `/post`. Resolves with the on-chain location, or with the
+ * queue ticket when the gate's root slot was taken (hand it to waitForLiteQueue); throws
+ * LiteRelayError on every other failure.
+ */
+export async function postLiteRootPost(endpoint: string, request: LiteReplyRequest): Promise<LiteRelayOk | LiteQueued> {
+  const payload = await callRelay<LiteRelayOk, LiteRelayFailure | LiteQueued>(endpoint, postInit(request));
+  if (payload.ok) return payload;
+  if (payload.code === 'queued') return payload;
+  throw new LiteRelayError(payload.code, payload.message);
+}
+
+function queueUrl(baseUrl: string, id: string): string {
+  return `${baseUrl.replace(/\/+$/, '')}/queue/${encodeURIComponent(id)}`;
+}
+
+/** GET a queued root post's state; throws LiteRelayError (e.g. an unknown id). */
+export function getLiteQueueEntry(baseUrl: string, id: string): Promise<LiteQueueEntry> {
+  return relayOrThrow(queueUrl(baseUrl, id));
+}
+
+/**
+ * Post a `ready` queue entry. With `request` (re-signed for the entry's gate_account, same
+ * comment) the relay posts that; without it the relay reuses the original request if its
+ * attestation is still good for the reserved gate, else throws `queue_resign_required`.
+ */
+export function postLiteQueued(baseUrl: string, id: string, request?: LiteReplyRequest): Promise<LiteRelayOk> {
+  return relayOrThrow(`${queueUrl(baseUrl, id)}/post`, postInit(request ?? {}));
+}
+
+/** Cancel a queued or ready entry; resolves with its (cancelled) state. */
+export function cancelLiteQueued(baseUrl: string, id: string): Promise<LiteQueueEntry> {
+  return relayOrThrow(queueUrl(baseUrl, id), { method: 'DELETE' });
 }
 
 /** POST an edit to the relay's `/edit`; resolves with the on-chain location or throws LiteRelayError. */

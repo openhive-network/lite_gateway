@@ -20,9 +20,11 @@ browser (@hiveio/lite-account)             lite_gateway service                 
 | `schema.ts`                        | zod shape checks for the three request bodies                                                                                 |
 | `relay/validate.ts`                | semantics: wraps the package's pure `validateLiteReply`; `retract_post` validation                                            |
 | `relay/service.ts`                 | the orchestration: gate binding, ban, registration policy, quota, slot claim, broadcast, bookkeeping, compensation on failure |
+| `relay/queue.ts`                   | the root-post queue: enqueue, due-time estimate, scheduling pass and timer, dequeue, cancel                                   |
 | `db/gateways.ts`                   | pool table, atomic slot claim/release, "next account"                                                                         |
 | `db/identities.ts`                 | identity state, daily quota (atomic check-and-increment)                                                                      |
 | `db/posts.ts`                      | what we relayed, for edit/delete ownership                                                                                    |
+| `db/root-queue.ts`                 | `root_queue` rows: atomic state transitions, gate reservations                                                                |
 | `db/haf.ts`                        | reads from the HAF apps and views                                                                                             |
 | `chain/*`                          | wax chain, bridged comment / delete transactions, `register_gate`                                                             |
 | `captcha.ts`                       | `CaptchaVerifier` interface; `none`, Cloudflare Turnstile                                                                     |
@@ -35,8 +37,48 @@ one reply per `HIVE_MIN_REPLY_INTERVAL_HF20` (3 s), five `custom_json` per block
 claimed with a single `UPDATE … WHERE last_x_at <= now() - interval RETURNING previous`, so
 concurrent requests for the same account serialize in the database; a failed broadcast
 restores `previous`. A request waits up to `LITE_GATEWAY_CLAIM_WAIT_MS` for a reply slot and
-never for a root slot (the client is told `retry_after_s`; the queue in `root_queue` is the
-planned follow-up).
+never for a root slot: a root post whose slot is taken is queued.
+
+### Root-post queue
+
+Decision "re-sign at dequeue" (implementation plan §0.3, §6 #5): the browser holds the key, so
+the gateway never holds a long-lived attestation; it asks the client to sign when a gate is
+reserved for it.
+
+- **Enqueue** (`POST /post`): when the signed gate's root slot is taken and the pool's queue
+  has fewer than `LITE_GATEWAY_ROOT_QUEUE_DEPTH` (50) entries and the estimated wait is at most
+  `LITE_GATEWAY_ROOT_QUEUE_MAX_WAIT_S` (3600), the validated request is stored in `root_queue`
+  and the answer is **202** `{ code: 'queued', queue_id, due_at, retry_after_s }`; otherwise
+  `pool_busy` as before. `queue_id` is a random UUID: possession is the authorization. The
+  post keeps its quota until it is posted, cancelled or expires (then it is refunded).
+  `DEPTH=0` turns the queue off.
+- **Order and estimate.** The queue is FIFO per pool by `created_at`. `due_at` is only an
+  estimate: the pool's gates' slot streams (`last_root_post_at + k·interval`, from
+  `ready_until` for a reserved gate) merged, and the entry's position-th slot taken. It is
+  refreshed on every poll.
+- **Scheduling.** A pass expires entries whose reservation (`sign_window_elapsed`) or wait
+  (`wait_exceeded`) ran out, refunding their quota, then reserves every free gate of the pool
+  for the oldest queued entries: `ready`, `gate_account`, `ready_until = now +
+LITE_GATEWAY_QUEUE_SIGN_WINDOW_S` (120). It runs on every queue request and new root post
+  for that pool, and every `LITE_GATEWAY_QUEUE_TICK_MS` (5000) over all pools, which also
+  prunes finished entries older than `LITE_GATEWAY_QUEUE_RETENTION_H` (24). A pass holds the
+  pool's row lock and locks the pool's gate rows before reading them; a root claim locks its
+  gate row before checking for a reservation; so a reservation and a claim of the same gate
+  are serialized. A partial unique index allows one `ready` entry per gate.
+- **Reservation.** While it lasts, `claimGateway(gate, 'root')` refuses everyone but that
+  entry (`available_in_s` = to `ready_until`), `GET /gates` shows `reserved_until`, and
+  `GET /gates/next?kind=root` prefers unreserved gates (a reserved one is offered only when
+  every gate of the pool is reserved, so a client can still sign and be queued).
+- **Dequeue** (`POST /queue/:id/post`): the request re-signed for `gate_account` (same
+  attester, same content hash) or `{}` to reuse the stored one if its attestation names that
+  gate and expires more than 30 s ahead (else `queue_resign_required`). Then the normal root
+  path through the reserved gate; the entry becomes `done`. A failed broadcast gives the slot
+  back and leaves the entry `ready` until `ready_until`, so the client can retry. A post that
+  completes after its entry expired or was cancelled is recorded `done` and logged (its quota
+  was already refunded).
+- **Cancel** (`DELETE /queue/:id`) from `queued` or `ready`: releases the reservation and
+  refunds the quota. An unused reservation consumed no root slot, so the next entry gets the
+  gate at once.
 
 ## State
 
@@ -66,5 +108,7 @@ database (the installer tolerates their absence; `/health` reports `degraded`).
   (`scripts/run_e2e_test.sh`, mirrors `lite_posts/scripts/run_e2e_test.sh`): hived + HAF +
   the three apps + the gateway from a built image, driven by `service/src/cli/client.ts`.
   Covers startup `register_gate`, `/reply` (first post registers the identity), `/post`,
-  `pool_busy`, name availability, `/sync-status`, `/edit` (new attested version), `/delete`
-  through `delete_comment` and through the tombstone fallback.
+  the root-post queue (hived's root interval shortened to 20 s: a queued post the client
+  re-signs, a cancelled one, an expired one), name availability, `/sync-status`, `/edit`
+  (new attested version), `/delete` through `delete_comment` and through the tombstone
+  fallback.

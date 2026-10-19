@@ -1,6 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import {
   buildLiteDeleteRequest,
   buildLiteEditRequest,
+  buildLiteReplyRequest,
   contentHash,
   createLiteIdentity,
   generateKeyPair,
@@ -17,6 +19,7 @@ import type { L2Envelope } from '../src/chain/hive';
 import type { GatewayConfig } from '../src/config';
 import type { Db, Queryable } from '../src/db/client';
 import type { PostRow } from '../src/db/posts';
+import type { QueueRow } from '../src/db/root-queue';
 import type { RelayDeps } from '../src/relay/service';
 
 /** A database that answers every query with no rows (enough for the routes that do not relay). */
@@ -44,6 +47,7 @@ const cfg: GatewayConfig = {
   captcha: { provider: 'none' },
   enableEdits: true,
   rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
+  rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 },
   logLevel: 'silent'
 };
 
@@ -408,5 +412,243 @@ describe('deletes', () => {
     const again = await deleted.app.inject({ method: 'POST', url: '/delete', payload: deleteRequest() });
     expect(again.json()).to.include({ code: 'not_found' });
     await deleted.app.close();
+  });
+});
+
+/**
+ * The rows the root-post paths touch, in memory: gate1 posted a root 5 s ago (so its slot is
+ * taken unless `slotFree`), and the queue entries by queue_id.
+ */
+class FakeQueueDb implements Db {
+  readonly entries = new Map<string, QueueRow>();
+  slotFree = false;
+  refunds = 0;
+
+  query = async <R>(text: string, params: unknown[] = []): Promise<R[]> => {
+    const rows = (r: unknown[]): R[] => (isRows<R>(r) ? r : []);
+    const entry = this.entries.get(String(params[0]));
+    if (text.includes('INSERT INTO lite_gateway.identities'))
+      return rows([{ tier: 'probation', registered_at: new Date(), banned_at: null, banned_reason: null }]);
+    if (text.includes('INSERT INTO lite_gateway.quota_ledger')) return rows([{ ok: 1 }]);
+    if (text.includes('UPDATE lite_gateway.quota_ledger')) {
+      this.refunds += 1;
+      return [];
+    }
+    if (text.includes('ready_until - now()')) return []; // no reservation of gate1
+    if (text.includes('UPDATE lite_gateway.gateways AS g')) return rows(this.slotFree ? [{ previous: null }] : []);
+    if (text.includes('AS available_in_s')) return rows([{ available_in_s: 295 }]);
+    if (text.includes('FROM lite_gateway.gateways g ORDER BY'))
+      return rows([
+        {
+          account: 'gate1',
+          pool: 'default',
+          enabled: true,
+          accepts_new: true,
+          last_root_post_at: new Date(Date.now() - 5000),
+          last_reply_at: null,
+          reserved_until: null
+        }
+      ]);
+    if (text.includes('count(*) FILTER')) {
+      const active = [...this.entries.values()].filter((e) => e.state === 'queued' || e.state === 'ready').length;
+      return rows([{ active, queued: active }]);
+    }
+    if (text.includes('INSERT INTO lite_gateway.root_queue')) {
+      const queueId = randomUUID();
+      this.entries.set(queueId, {
+        queue_id: queueId,
+        did: String(params[0]),
+        pool: String(params[1]),
+        request: JSON.parse(String(params[2])),
+        permlink: String(params[3]),
+        content_hash: String(params[4]),
+        state: 'queued',
+        due_at: params[5] instanceof Date ? params[5] : new Date(),
+        gate_account: null,
+        ready_at: null,
+        ready_until: null,
+        trx_id: null,
+        reason: null,
+        created_at: new Date(),
+        position: 1
+      });
+      return rows([{ queue_id: queueId }]);
+    }
+    if (text.includes('WHERE q.queue_id = $1')) return rows(entry ? [{ ...entry }] : []);
+    if (entry && text.includes("SET state = 'done'") && entry.state !== 'done') {
+      const previous = entry.state;
+      Object.assign(entry, { state: 'done', trx_id: params[1], permlink: params[2], position: null });
+      return rows([{ previous }]);
+    }
+    if (entry && text.includes("SET state = 'cancelled'") && (entry.state === 'queued' || entry.state === 'ready')) {
+      Object.assign(entry, { state: 'cancelled', reason: 'cancelled', position: null });
+      return rows([{ did: entry.did }]);
+    }
+    return [];
+  };
+
+  withTransaction = async <T>(fn: (tx: Queryable) => Promise<T>): Promise<T> => fn(this);
+  end = async () => undefined;
+}
+
+const ROOT = { parent_author: '', parent_permlink: 'test', title: 'A queued post', body: 'root body', tags: ['test'] };
+
+function rootRequest(expirationMinutes = 10) {
+  return buildLiteReplyRequest({
+    identity: IDENTITY,
+    gateAccount: 'gate1',
+    chainId: MAINNET_CHAIN_ID,
+    comment: ROOT,
+    expirationMinutes
+  }).request;
+}
+
+async function queueApp(rootQueue: Partial<GatewayConfig['rootQueue']> = {}) {
+  const db = new FakeQueueDb();
+  const app = await buildApp(deps({ db, cfg: { ...cfg, rootQueue: { ...cfg.rootQueue, ...rootQueue } } }));
+  return { app, db };
+}
+
+/** Queue a root post (gate1's slot is taken) and make the entry ready on gate1 as the scheduler would. */
+async function readyEntry(db: FakeQueueDb, app: Awaited<ReturnType<typeof buildApp>>, expirationMinutes: number) {
+  const res = await app.inject({ method: 'POST', url: '/post', payload: rootRequest(expirationMinutes) });
+  const id = res.json<{ queue_id: string }>().queue_id;
+  const entry = db.entries.get(id);
+  if (!entry) throw new Error('not queued');
+  Object.assign(entry, {
+    state: 'ready',
+    gate_account: 'gate1',
+    ready_at: new Date(),
+    ready_until: new Date(Date.now() + 60_000),
+    position: null
+  });
+  db.slotFree = true;
+  return id;
+}
+
+describe('root-post queue', () => {
+  it('advertises its limits in /info', async () => {
+    const { app } = await queueApp({ depth: 7, maxWaitS: 900, signWindowS: 30 });
+    const info = await app.inject({ method: 'GET', url: '/info' });
+    expect(info.json<{ limits: { root_queue: unknown } }>().limits.root_queue).to.deep.equal({
+      depth: 7,
+      max_wait_s: 900,
+      sign_window_s: 30
+    });
+    await app.close();
+  });
+
+  it('queues a root post whose slot is taken (202) and reports it while it waits', async () => {
+    const { app, db } = await queueApp();
+    const res = await app.inject({ method: 'POST', url: '/post', payload: rootRequest() });
+    expect(res.statusCode, res.body).to.equal(202);
+    const queued = res.json<{ queue_id: string; due_at: string; retry_after_s: number }>();
+    expect(queued).to.include({ ok: false, code: 'queued' });
+    expect(queued.queue_id).to.match(/^[0-9a-f-]{36}$/);
+    expect(queued.retry_after_s).to.be.within(290, 300);
+    expect(res.headers['retry-after']).to.equal(String(queued.retry_after_s));
+    expect(db.entries.get(queued.queue_id)?.request).to.not.have.property('captcha_token');
+
+    const status = await app.inject({ method: 'GET', url: `/queue/${queued.queue_id}` });
+    expect(status.statusCode).to.equal(200);
+    expect(status.json()).to.include({ ok: true, id: queued.queue_id, state: 'queued', position: 1 });
+    expect(status.json()).to.have.keys('ok', 'id', 'state', 'position', 'due_at', 'retry_after_s');
+    const early = await app.inject({ method: 'POST', url: `/queue/${queued.queue_id}/post`, payload: {} });
+    expect(early.statusCode).to.equal(409);
+    expect(early.json()).to.include({ code: 'queue_not_ready' });
+    await app.close();
+  });
+
+  it('answers pool_busy, refunding the quota, when the queue is off or full', async () => {
+    const off = await queueApp({ depth: 0 });
+    const busy = await off.app.inject({ method: 'POST', url: '/post', payload: rootRequest() });
+    expect(busy.statusCode).to.equal(503);
+    expect(busy.json()).to.include({ ok: false, code: 'pool_busy', retry_after_s: 295 });
+    expect(off.db.entries.size).to.equal(0);
+    expect(off.db.refunds).to.equal(1);
+    await off.app.close();
+
+    const full = await queueApp({ depth: 1 });
+    expect((await full.app.inject({ method: 'POST', url: '/post', payload: rootRequest() })).statusCode).to.equal(202);
+    const second = await full.app.inject({ method: 'POST', url: '/post', payload: rootRequest() });
+    expect(second.statusCode).to.equal(503);
+    expect(second.json()).to.include({ code: 'pool_busy' });
+    expect(full.db.entries.size).to.equal(1);
+    await full.app.close();
+
+    const tooLong = await queueApp({ maxWaitS: 60 });
+    const far = await tooLong.app.inject({ method: 'POST', url: '/post', payload: rootRequest() });
+    expect(far.json()).to.include({ code: 'pool_busy' });
+    await tooLong.app.close();
+  });
+
+  it('answers not_found for an unknown or malformed queue id', async () => {
+    const { app } = await queueApp();
+    for (const id of [randomUUID(), 'not-a-uuid']) {
+      const res = await app.inject({ method: 'GET', url: `/queue/${id}` });
+      expect(res.statusCode).to.equal(404);
+      expect(res.json()).to.include({ ok: false, code: 'not_found' });
+    }
+    await app.close();
+  });
+
+  it('asks for a re-signature when the original attestation runs out, then posts the re-signed request', async () => {
+    const { app, db } = await queueApp();
+    const id = await readyEntry(db, app, 0.25);
+    const ready = await app.inject({ method: 'GET', url: `/queue/${id}` });
+    expect(ready.json()).to.include({ state: 'ready', gate_account: 'gate1' });
+    expect(ready.json()).to.have.property('ready_until');
+
+    const empty = await app.inject({ method: 'POST', url: `/queue/${id}/post`, payload: {} });
+    expect(empty.statusCode).to.equal(409);
+    expect(empty.json()).to.include({ code: 'queue_resign_required' });
+
+    const resigned = rootRequest();
+    const posted = await app.inject({ method: 'POST', url: `/queue/${id}/post`, payload: resigned });
+    expect(posted.statusCode, posted.body).to.equal(200);
+    const permlink = resigned.attest_tx.operations[0]?.args.permlink;
+    expect(posted.json()).to.deep.equal({ ok: true, trx_id: 'trx', l1_author: 'gate1', permlink });
+    const done = await app.inject({ method: 'GET', url: `/queue/${id}` });
+    expect(done.json()).to.include({ state: 'done', trx_id: 'trx', l1_author: 'gate1', permlink });
+
+    const again = await app.inject({ method: 'POST', url: `/queue/${id}/post`, payload: {} });
+    expect(again.statusCode).to.equal(409);
+    expect(again.json()).to.include({ code: 'queue_not_ready' });
+    const cancel = await app.inject({ method: 'DELETE', url: `/queue/${id}` });
+    expect(cancel.statusCode).to.equal(409);
+    expect(cancel.json()).to.include({ code: 'queue_not_ready' });
+    await app.close();
+  });
+
+  it('posts the queued request itself when its attestation still fits the reserved gate', async () => {
+    const { app, db } = await queueApp();
+    const id = await readyEntry(db, app, 10);
+    const posted = await app.inject({ method: 'POST', url: `/queue/${id}/post`, payload: {} });
+    expect(posted.statusCode, posted.body).to.equal(200);
+    expect(posted.json()).to.include({ ok: true, l1_author: 'gate1', permlink: db.entries.get(id)?.permlink });
+    await app.close();
+  });
+
+  it('answers queue_expired (410) for an expired entry and cancels a waiting one', async () => {
+    const { app, db } = await queueApp();
+    const id = await readyEntry(db, app, 10);
+    Object.assign(db.entries.get(id) ?? {}, { state: 'expired', reason: 'sign_window_elapsed' });
+    const late = await app.inject({ method: 'POST', url: `/queue/${id}/post`, payload: {} });
+    expect(late.statusCode).to.equal(410);
+    expect(late.json()).to.include({ code: 'queue_expired' });
+    expect((await app.inject({ method: 'GET', url: `/queue/${id}` })).json()).to.include({
+      state: 'expired',
+      reason: 'sign_window_elapsed'
+    });
+
+    db.slotFree = false;
+    const queued = await app.inject({ method: 'POST', url: '/post', payload: rootRequest() });
+    const other = queued.json<{ queue_id: string }>().queue_id;
+    const refundsBefore = db.refunds;
+    const cancel = await app.inject({ method: 'DELETE', url: `/queue/${other}` });
+    expect(cancel.statusCode, cancel.body).to.equal(200);
+    expect(cancel.json()).to.include({ ok: true, id: other, state: 'cancelled', reason: 'cancelled' });
+    expect(db.refunds).to.equal(refundsBefore + 1);
+    await app.close();
   });
 });

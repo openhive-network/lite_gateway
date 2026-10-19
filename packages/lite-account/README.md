@@ -11,7 +11,11 @@ the gateway service and by frontends such as Denser:
   `re-<parent-author>-<parent-permlink>-<hash6><rand4>`, a root post `<title-slug>-<hash6><rand4>`
   (just `<hash6><rand4>` when the title has nothing to slug).
 - `reply-flow` / `relay` / `relay-validate`: what the browser builds (replies, posts, edits, deletes),
-  what it sends to a gateway, and the gateway's pure validation of it.
+  what it sends to a gateway, and the gateway's pure validation of it. A root post goes through
+  `postLiteRootPost`, which resolves with a queue ticket when the gate's root slot is taken;
+  `waitForLiteQueue` then follows the ticket and calls back to re-sign the same content for the
+  gate the gateway reserved (`getLiteQueueEntry` / `postLiteQueued` / `cancelLiteQueued` are the
+  single calls).
 - `tombstone`: the canonical content a gateway blank-edits a deleted comment to when L1 refuses
   `delete_comment`.
 

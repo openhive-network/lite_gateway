@@ -8,11 +8,20 @@
  *   node dist/client.mjs reply         --gateway URL --identity FILE --name NAME --parent AUTHOR/PERMLINK --body TEXT
  *                                      [--title T] [--tags a,b] [--pool P]
  *   node dist/client.mjs post          --gateway URL --identity FILE --name NAME --category CAT --title T --body TEXT
- *                                      [--tags a,b] [--pool P]
+ *                                      [--tags a,b] [--pool P] [--expiration-min M] [--no-wait]
+ *   node dist/client.mjs queue-status  --gateway URL --id QUEUE_ID
+ *   node dist/client.mjs queue-cancel  --gateway URL --id QUEUE_ID
  *   node dist/client.mjs edit          --gateway URL --identity FILE --name NAME --l1-author A --permlink P
  *                                      --parent-permlink Y [--parent-author X] --body TEXT [--title T] [--tags a,b]
  *   node dist/client.mjs delete        --gateway URL --identity FILE --name NAME --l1-author A --permlink P
  *                                      --parent-permlink Y [--parent-author X]
+ *
+ * A root post whose gate slot is taken is queued by the gateway: `post` then prints the ticket
+ * ({ code: 'queued', queue_id, due_at, state, position }) as one JSON line on stderr and waits
+ * for the entry, re-signing the same content for the gate reserved for it when the gateway asks
+ * (a { event: 'resign', gate_account } line on stderr). `--expiration-min` (default 10) is the
+ * attestation's validity: the gateway reuses the original one while it is still good for the
+ * reserved gate. With `--no-wait` it prints the ticket on stdout and exits 0.
  *
  * edit/delete name the post's parent as it was posted: --parent-author is omitted for a root
  * post, whose --parent-permlink is its category. delete also signs the tombstone attestation,
@@ -26,7 +35,12 @@ import {
   buildLiteDeleteRequest,
   buildLiteEditRequest,
   buildLiteReplyRequest,
+  cancelLiteQueued,
   createLiteIdentity,
+  getLiteQueueEntry,
+  LiteRelayError,
+  postLiteRootPost,
+  waitForLiteQueue,
   type CommentContent,
   type LiteIdentity
 } from '@hiveio/lite-account';
@@ -35,6 +49,9 @@ import { z } from 'zod';
 
 type Args = { command: string; opts: Map<string, string> };
 
+/** Options that take no value; present means 'true'. */
+const FLAGS = new Set(['no-wait']);
+
 function parseArgs(argv: readonly string[]): Args {
   const [command = 'help', ...rest] = argv;
   const opts = new Map<string, string>();
@@ -42,7 +59,9 @@ function parseArgs(argv: readonly string[]): Args {
     const arg = rest[i];
     if (arg === undefined || !arg.startsWith('--')) throw new Error(`unexpected argument: ${String(arg)}`);
     const eq = arg.indexOf('=');
-    if (eq > 0) {
+    if (FLAGS.has(arg.slice(2))) {
+      opts.set(arg.slice(2), 'true');
+    } else if (eq > 0) {
       opts.set(arg.slice(2, eq), arg.slice(eq + 1));
     } else {
       const value = rest[i + 1];
@@ -128,7 +147,16 @@ function tagsOf(opts: Map<string, string>): string[] {
   return raw === undefined || raw === '' ? [] : raw.split(',').map((t) => t.trim());
 }
 
-async function relay(kind: 'reply' | 'root', gateway: string, opts: Map<string, string>): Promise<Relayed> {
+function expirationMinutes(opts: Map<string, string>): number | undefined {
+  const raw = opts.get('expiration-min');
+  if (raw === undefined) return undefined;
+  const minutes = Number(raw);
+  if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('--expiration-min must be a positive number');
+  return minutes;
+}
+
+/** A new post, ready to sign for any gate account: the identity, the content and the gateway's signing context. */
+async function newPost(kind: 'reply' | 'root', gateway: string, opts: Map<string, string>) {
   const name = need(opts, 'name');
   const identityFile = need(opts, 'identity');
   const identity = loadIdentity(identityFile, name);
@@ -158,17 +186,68 @@ async function relay(kind: 'reply' | 'root', gateway: string, opts: Map<string, 
     };
   }
 
-  const built = buildLiteReplyRequest({
-    identity,
-    gateAccount: next.account,
-    chainId: info.chain_id,
-    comment,
-    apps: info.apps,
-    clientId: `cli:${identity.postingPublicKey}` // per device identity, like a browser's id
-  });
-  const result = await postJson(`${gateway}/${kind === 'reply' ? 'reply' : 'post'}`, built.request, relayOkSchema);
-  if (result.ok && !identity.registered) saveIdentity(identityFile, { ...identity, registered: true });
+  const expiration = expirationMinutes(opts);
+  const sign = (gateAccount: string) =>
+    buildLiteReplyRequest({
+      identity,
+      gateAccount,
+      chainId: info.chain_id,
+      comment,
+      apps: info.apps,
+      clientId: `cli:${identity.postingPublicKey}`, // per device identity, like a browser's id
+      ...(expiration === undefined ? {} : { expirationMinutes: expiration })
+    }).request;
+  const posted = (result: { ok: boolean }) => {
+    if (result.ok && !identity.registered) saveIdentity(identityFile, { ...identity, registered: true });
+  };
+  return { sign, gateAccount: next.account, posted };
+}
+
+async function reply(gateway: string, opts: Map<string, string>): Promise<Relayed> {
+  const post = await newPost('reply', gateway, opts);
+  const result = await postJson(`${gateway}/reply`, post.sign(post.gateAccount), relayOkSchema);
+  post.posted(result);
   return result;
+}
+
+/** The relay's answer as the CLI prints it: a LiteRelayError becomes the gateway's error body. */
+function relayErrorBody(error: unknown) {
+  if (!(error instanceof LiteRelayError)) throw error;
+  return { ok: false, code: error.code, message: error.message, ...(error.reason ? { reason: error.reason } : {}) };
+}
+
+/** A root post; a queued one is followed to its end (re-signing for the reserved gate) unless --no-wait. */
+async function rootPost(gateway: string, opts: Map<string, string>): Promise<{ ok: boolean; code?: string }> {
+  const post = await newPost('root', gateway, opts);
+  try {
+    const result = await postLiteRootPost(`${gateway}/post`, post.sign(post.gateAccount));
+    if (result.ok) {
+      post.posted(result);
+      return result;
+    }
+    const entry = await getLiteQueueEntry(gateway, result.queue_id);
+    const ticket = { ...result, state: entry.state, ...(entry.state === 'queued' ? { position: entry.position } : {}) };
+    if (opts.has('no-wait')) return ticket;
+    console.error(JSON.stringify(ticket));
+    const resign = (gateAccount: string) => {
+      console.error(JSON.stringify({ event: 'resign', gate_account: gateAccount }));
+      return post.sign(gateAccount);
+    };
+    const done = await waitForLiteQueue(gateway, result, { resign });
+    post.posted(done);
+    return done;
+  } catch (error) {
+    return relayErrorBody(error);
+  }
+}
+
+async function queueCommand(command: 'queue-status' | 'queue-cancel', gateway: string, opts: Map<string, string>) {
+  const id = need(opts, 'id');
+  try {
+    return await (command === 'queue-status' ? getLiteQueueEntry(gateway, id) : cancelLiteQueued(gateway, id));
+  } catch (error) {
+    return relayErrorBody(error);
+  }
 }
 
 /** An existing post of this identity: where it is on L1, the parent it was posted under, the signing context. */
@@ -210,7 +289,9 @@ async function remove(gateway: string, opts: Map<string, string>) {
 async function main(argv: readonly string[]): Promise<number> {
   const { command, opts } = parseArgs(argv);
   if (command === 'help') {
-    console.log('commands: info | availability --name N | reply | post | edit | delete ...  (see source header)');
+    console.log(
+      'commands: info | availability --name N | reply | post | edit | delete | queue-status | queue-cancel ...  (see source header)'
+    );
     return 0;
   }
   const gateway = need(opts, 'gateway').replace(/\/+$/, '');
@@ -224,10 +305,18 @@ async function main(argv: readonly string[]): Promise<number> {
       output = await getJson(`${gateway}/names/${encodeURIComponent(need(opts, 'name'))}/availability`);
       break;
     case 'reply':
-    case 'post': {
-      const result = await relay(command === 'reply' ? 'reply' : 'root', gateway, opts);
+    case 'post':
+    case 'queue-status':
+    case 'queue-cancel': {
+      const result =
+        command === 'reply'
+          ? await reply(gateway, opts)
+          : command === 'post'
+            ? await rootPost(gateway, opts)
+            : await queueCommand(command, gateway, opts);
       output = result;
-      if (!result.ok) exitCode = 1;
+      // a ticket printed with --no-wait is not a failure: the gateway took the post
+      if (!result.ok && !('code' in result && result.code === 'queued')) exitCode = 1;
       break;
     }
     case 'edit':
