@@ -30,6 +30,8 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
 - **Pools** several gate accounts and tells clients which one to sign for (`GET /gates/next`).
   hived allows one root post per author per 5 minutes and one reply per 3 seconds, so
   throughput scales with the pool.
+- **Queues root posts** when the signed gate's 5-minute root slot is taken (see "Root post
+  queue" below).
 - **Edits and deletes** (`POST /edit`, `POST /delete`) go to the account that posted the
   original: L1 identifies a comment by (author, permlink), so a post is bound to its gate
   account for life. An edit is a new version the lite account attests. When hived refuses
@@ -81,6 +83,26 @@ The identity file is created on first use (mode 0600) and marked registered afte
 accepted post. Output is one JSON document; a refused relay call prints the gateway's error
 body and exits 1.
 
+### Root post queue
+
+A root post whose gate account posted a root less than 5 minutes ago is not refused: the
+gateway queues it per pool (FIFO, at most `LITE_GATEWAY_ROOT_QUEUE_DEPTH` entries, waits up to
+`LITE_GATEWAY_ROOT_QUEUE_MAX_WAIT_S`) and answers 202 with a `queue_id`. When a gate frees it is
+reserved for the oldest entry for `LITE_GATEWAY_QUEUE_SIGN_WINDOW_S`; the client re-signs its
+attestation for that gate (the content cannot change) and posts it through
+`POST /queue/{id}/post`. An unused reservation expires and passes the gate on; cancelled and
+expired posts get their quota back. `LITE_GATEWAY_ROOT_QUEUE_DEPTH=0` turns the queue off
+(`pool_busy` as before). Browsers use `postLiteRootPost` + `waitForLiteQueue` from
+`@hiveio/lite-account`; the CLI does the same:
+
+```bash
+$C post         --gateway $GW --identity carol.json --name carol --category test --title "t" --body "b"
+                # queued: prints the ticket on stderr, waits, re-signs, prints the result
+$C post         ... --no-wait          # print the ticket and exit
+$C queue-status --gateway $GW --id QUEUE_ID
+$C queue-cancel --gateway $GW --id QUEUE_ID
+```
+
 The HAF database must have the `l2_framework`, `lite_account` and `lite_posts` apps
 installed (the service reads their schemas; it never writes them).
 
@@ -98,7 +120,8 @@ docker build -t lite_gateway .
 harness inside a testnet HAF container: hived, HAF, the three apps, the gateway schema and the
 gateway itself (taken from a built image and run with the container's Node.js), then the
 client above as the browser. It covers startup `register_gate`, a first reply that registers
-the identity, a second reply, a root post, `pool_busy`, name availability and `/sync-status`.
+the identity, a second reply, a root post, the root post queue (a re-signed, a cancelled and an
+expired entry), edits, deletes, name availability and `/sync-status`.
 
 ```bash
 HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:6f476cfd \

@@ -31,7 +31,12 @@ export function registerInfoRoutes(app: FastifyInstance, deps: RelayDeps, spec: 
         root_posts_per_day: cfg.quota.rootPerDay,
         replies_per_day: cfg.quota.repliesPerDay,
         max_body_bytes: cfg.maxBodyBytes,
-        max_expiration_minutes: cfg.maxExpirationMinutes
+        max_expiration_minutes: cfg.maxExpirationMinutes,
+        root_queue: {
+          depth: cfg.rootQueue.depth,
+          max_wait_s: cfg.rootQueue.maxWaitS,
+          sign_window_s: cfg.rootQueue.signWindowS
+        }
       },
       features: { edits: cfg.enableEdits, deletes: cfg.enableEdits, tombstone_deletes: cfg.enableEdits }
     };

@@ -1,12 +1,14 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { l2Digest, MAINNET_CHAIN_ID } from './digest.js';
 import { bridgedCommentMetadata, type L2Transaction } from './ops.js';
 import { LiteRelayValidationError, validateLiteReply } from './relay-validate.js';
+import { LiteRelayError, type LiteQueued, type LiteReplyRequest } from './relay.js';
 import {
   buildLiteDeleteRequest,
   buildLiteEditRequest,
   buildLiteReplyRequest,
-  createLiteIdentity
+  createLiteIdentity,
+  waitForLiteQueue
 } from './reply-flow.js';
 import { recoverPublicKey } from './sign.js';
 import { LITE_TOMBSTONE_BODY, tombstoneCommentMetadata } from './tombstone.js';
@@ -192,5 +194,109 @@ describe('lite edit and delete builders', () => {
       tags: [],
       lite_posts_test: { attester: 'brave-otter-4823', alg: 'lite-comment-v1', deleted: true }
     });
+  });
+});
+
+describe('waitForLiteQueue', () => {
+  const BASE = 'https://relay.example';
+  const ID = '6f1c2c1e-2b8b-4a49-9b1f-0d3c5a7e9f10';
+  const TICKET: LiteQueued = {
+    ok: false,
+    code: 'queued',
+    message: 'queued',
+    queue_id: ID,
+    due_at: '2026-10-19T12:05:00.000Z',
+    retry_after_s: 20
+  };
+  const DONE = { ok: true, trx_id: 't1', l1_author: 'gate2', permlink: 'a-queued-post-abc' };
+  const entry = (state: string, extra: Record<string, unknown> = {}) => ({
+    ok: true,
+    id: ID,
+    state,
+    due_at: TICKET.due_at,
+    ...extra
+  });
+  const READY = entry('ready', { gate_account: 'gate2', ready_until: '2026-10-19T12:07:00.000Z' });
+
+  type Call = { method: string; url: string; body?: unknown };
+
+  /** A relay answering the queue GETs and POSTs from two scripts, recording every call. */
+  function scriptedRelay(polls: unknown[], posts: { status: number; body: unknown }[]) {
+    const calls: Call[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const method = init?.method ?? 'GET';
+      const call: Call = { method, url: String(input) };
+      if (typeof init?.body === 'string') call.body = JSON.parse(init.body);
+      calls.push(call);
+      const next = method === 'GET' ? { status: 200, body: polls.shift() } : posts.shift();
+      if (!next) throw new Error(`unscripted ${method} ${String(input)}`);
+      return new Response(JSON.stringify(next.body), { status: next.status });
+    });
+    return calls;
+  }
+
+  const resigned: LiteReplyRequest = {
+    attester: 'brave-otter-4823',
+    comment: { parent_author: '', parent_permlink: 'test', title: 'A queued post', body: 'b', tags: [] },
+    attest_tx: { app: 'lite_posts', version: 1, operations: [], expiration: '2026-10-19T12:10:00', signatures: [] }
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('polls until the entry is ready, then re-signs for the reserved gate when the relay asks', async () => {
+    const calls = scriptedRelay(
+      [entry('queued', { position: 1, retry_after_s: 20 }), READY],
+      [
+        { status: 409, body: { ok: false, code: 'queue_resign_required', message: 'sign for gate2' } },
+        { status: 200, body: DONE }
+      ]
+    );
+    const resign = vi.fn((_gate: string) => resigned);
+    expect(await waitForLiteQueue(BASE, TICKET, { resign, pollMs: 1 })).to.deep.equal(DONE);
+    expect(resign).toHaveBeenCalledTimes(1);
+    expect(resign).toHaveBeenCalledWith('gate2');
+    expect(calls).to.deep.equal([
+      { method: 'GET', url: `${BASE}/queue/${ID}` },
+      { method: 'GET', url: `${BASE}/queue/${ID}` },
+      { method: 'POST', url: `${BASE}/queue/${ID}/post`, body: {} },
+      { method: 'POST', url: `${BASE}/queue/${ID}/post`, body: resigned }
+    ]);
+  });
+
+  it('does not re-sign when the relay can post the original attestation, and resolves a done entry', async () => {
+    scriptedRelay([READY], [{ status: 200, body: DONE }]);
+    const resign = vi.fn((_gate: string) => resigned);
+    expect(await waitForLiteQueue(BASE, TICKET, { resign, pollMs: 1 })).to.deep.equal(DONE);
+    expect(resign).not.toHaveBeenCalled();
+    scriptedRelay([entry('done', { trx_id: 't1', l1_author: 'gate2', permlink: DONE.permlink })], []);
+    expect(await waitForLiteQueue(BASE, TICKET, { resign, pollMs: 1 })).to.deep.equal(DONE);
+  });
+
+  it("throws the queue's terminal reason", async () => {
+    scriptedRelay([entry('expired', { reason: 'sign_window_elapsed' })], []);
+    const expired = await waitForLiteQueue(BASE, TICKET, { resign: () => resigned, pollMs: 1 }).catch((e) => e);
+    expect(expired).to.be.instanceOf(LiteRelayError);
+    expect(expired).to.include({ code: 'queue_expired', reason: 'sign_window_elapsed' });
+    scriptedRelay([entry('cancelled', { reason: 'cancelled' })], []);
+    const cancelled = await waitForLiteQueue(BASE, TICKET, { resign: () => resigned, pollMs: 1 }).catch((e) => e);
+    expect(cancelled).to.include({ code: 'queue_not_ready', reason: 'cancelled' });
+  });
+
+  it('retries a failed post of a ready entry once, then gives up with the relay error', async () => {
+    const failed = { status: 502, body: { ok: false, code: 'broadcast_failed', message: 'node down' } };
+    const calls = scriptedRelay([READY, READY], [failed, failed]);
+    const error = await waitForLiteQueue(BASE, TICKET, { resign: () => resigned, pollMs: 1 }).catch((e) => e);
+    expect(error).to.include({ code: 'broadcast_failed', message: 'node down' });
+    expect(calls.filter((c) => c.method === 'POST')).to.have.length(2);
+  });
+
+  it('stops polling when aborted', async () => {
+    scriptedRelay([], []);
+    const controller = new AbortController();
+    const waiting = waitForLiteQueue(BASE, TICKET, { resign: () => resigned, signal: controller.signal });
+    controller.abort(new Error('user left'));
+    expect(await waiting.catch((e) => e)).to.have.property('message', 'user left');
   });
 });

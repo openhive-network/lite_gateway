@@ -43,7 +43,7 @@ function gateFor(deps: RelayDeps, account: string | undefined): GateKey {
 /**
  * Take the account's slot for `kind`, waiting briefly for a reply slot (hived allows one
  * reply per author per 3 s) but never for a root slot (5 minutes: answer pool_busy with
- * retry_after and let the client pick another account or come back).
+ * retry_after; with the root-post queue on, relayRootPost queues the post instead).
  */
 async function claimWithWait(deps: RelayDeps, account: string, kind: PostKind): Promise<Date | null> {
   const interval = kind === 'root' ? deps.cfg.rootIntervalS : deps.cfg.replyIntervalS;
@@ -69,22 +69,14 @@ async function requireNotBanned(deps: RelayDeps, did: string): Promise<IdentityS
 }
 
 /**
- * Registration policy for a first post: CAPTCHA (if the deployment requires one) and name
- * availability in BOTH namespaces -- the lite registry and L1 accounts -- so a lite name can
- * later be carried over at graduation. Without register_tx the account must already exist
- * (as seen by the lite_account app, or relayed by us moments ago and not yet indexed).
+ * Registration policy for a first post: name availability in BOTH namespaces -- the lite
+ * registry and L1 accounts -- so a lite name can later be carried over at graduation. Without
+ * register_tx the account must already exist (as seen by the lite_account app, or relayed by
+ * us moments ago and not yet indexed).
  */
-async function checkRegistration(
-  deps: RelayDeps,
-  req: RelayNewRequest,
-  identity: IdentityState,
-  ip: string
-): Promise<void> {
+async function checkRegistration(deps: RelayDeps, req: RelayNewRequest, identity: IdentityState): Promise<void> {
   const name = req.attester;
   if (req.register_tx) {
-    if (deps.captcha.required && !(await deps.captcha.verify(req.captcha_token, ip))) {
-      fail(req.captcha_token ? 'captcha_failed' : 'captcha_required', 'registration needs a valid CAPTCHA token');
-    }
     if (identity.registered || (await liteNameExists(deps.db, name)))
       fail('name_taken', `lite name ${name} is already registered`);
     if (await l1AccountExists(deps.db, name)) fail('name_taken', `${name} is an existing Hive account`);
@@ -93,8 +85,22 @@ async function checkRegistration(
   }
 }
 
-/** A new root post or reply through the gate the client signed for. */
-export async function relayNew(deps: RelayDeps, req: RelayNewRequest, kind: PostKind, ip: string): Promise<RelayOk> {
+/** A first post (register_tx) needs a valid CAPTCHA token when the deployment requires one. */
+export async function requireCaptcha(deps: RelayDeps, req: RelayNewRequest, ip: string): Promise<void> {
+  if (req.register_tx && deps.captcha.required && !(await deps.captcha.verify(req.captcha_token, ip))) {
+    fail(req.captcha_token ? 'captcha_failed' : 'captcha_required', 'registration needs a valid CAPTCHA token');
+  }
+}
+
+/** A new post that passed every check that costs nothing: bound to its gate, validated, its author allowed. */
+export type AdmittedNew = { gate: GateKey; kind: PostKind; did: string; permlink: string; signer: string };
+
+/**
+ * The checks of a new root post or reply before quota and slot: the gate it is bound to,
+ * the root/reply shape, the package's validation, ban and registration policy. The CAPTCHA
+ * (requireCaptcha) is separate: a queued post passed it when it was queued.
+ */
+export async function admitNew(deps: RelayDeps, req: RelayNewRequest, kind: PostKind): Promise<AdmittedNew> {
   const gate = gateFor(deps, signedGateAccount(req.attest_tx));
   if (kind === 'root' && req.comment.parent_author !== '')
     fail('invalid_request', 'a root post has an empty parent_author');
@@ -102,47 +108,97 @@ export async function relayNew(deps: RelayDeps, req: RelayNewRequest, kind: Post
   const validated = validateNew(req, gate.account, deps.cfg);
   const did = liteDid(req.attester);
   const identity = await requireNotBanned(deps, did);
-  await checkRegistration(deps, req, identity, ip);
+  await checkRegistration(deps, req, identity);
+  return { gate, kind, did, permlink: validated.permlink, signer: validated.signer };
+}
 
+/** Count the post against its identity's daily quota (refund with refundQuota when it does not go out). */
+export async function consumeNewQuota(deps: RelayDeps, did: string, kind: PostKind): Promise<void> {
   const limit = kind === 'root' ? deps.cfg.quota.rootPerDay : deps.cfg.quota.repliesPerDay;
   if (!(await consumeQuota(deps.db, did, kind, limit)))
     fail('quota_exceeded', `daily ${kind} quota of ${limit} reached`);
-  let previous: Date | null;
-  try {
-    previous = await claimWithWait(deps, gate.account, kind);
-  } catch (error) {
-    await refundQuota(deps.db, did, kind);
-    throw error;
-  }
+}
 
+/**
+ * Broadcast an admitted post through its claimed gate slot and return the trx id. On failure
+ * the slot is given back and the mapped GatewayError thrown; the quota is the caller's.
+ */
+export async function broadcastNew(
+  deps: RelayDeps,
+  a: AdmittedNew,
+  req: RelayNewRequest,
+  previous: Date | null
+): Promise<string> {
   const l2 = req.register_tx ? [req.register_tx, req.attest_tx] : [req.attest_tx];
-  let trxId: string;
   try {
-    trxId = await deps.broadcaster.bridgedComment(
-      gate,
-      { kind, attester: req.attester, permlink: validated.permlink, content: req.comment },
+    return await deps.broadcaster.bridgedComment(
+      a.gate,
+      { kind: a.kind, attester: req.attester, permlink: a.permlink, content: req.comment },
       l2
     );
   } catch (error) {
-    await releaseGateway(deps.db, gate.account, kind, previous);
-    await refundQuota(deps.db, did, kind);
-    deps.log.error({ err: error, did, gate: gate.account, kind }, 'bridged comment broadcast failed');
+    await releaseGateway(deps.db, a.gate.account, a.kind, previous);
+    deps.log.error({ err: error, did: a.did, gate: a.gate.account, kind: a.kind }, 'bridged comment broadcast failed');
     throw broadcastError(error);
   }
+}
+
+/** Book a broadcast post (posts, registration) and answer its on-chain location. */
+export async function recordNew(
+  deps: RelayDeps,
+  a: AdmittedNew,
+  req: RelayNewRequest,
+  trxId: string
+): Promise<RelayOk> {
   await recordPost(deps.db, {
-    l1Author: gate.account,
-    permlink: validated.permlink,
-    did,
-    kind,
-    pool: gate.pool,
+    l1Author: a.gate.account,
+    permlink: a.permlink,
+    did: a.did,
+    kind: a.kind,
+    pool: a.gate.pool,
     parentAuthor: req.comment.parent_author,
     parentPermlink: req.comment.parent_permlink,
-    attestSigner: validated.signer,
+    attestSigner: a.signer,
     trxId
   });
-  if (req.register_tx) await markRegistered(deps.db, did, trxId);
-  deps.log.info({ trxId, did, gate: gate.account, kind, permlink: validated.permlink }, 'bridged comment broadcast');
-  return { ok: true, trx_id: trxId, l1_author: gate.account, permlink: validated.permlink };
+  if (req.register_tx) await markRegistered(deps.db, a.did, trxId);
+  deps.log.info(
+    { trxId, did: a.did, gate: a.gate.account, kind: a.kind, permlink: a.permlink },
+    'bridged comment broadcast'
+  );
+  return { ok: true, trx_id: trxId, l1_author: a.gate.account, permlink: a.permlink };
+}
+
+/** Broadcast and record a post whose quota and slot are taken; a failed broadcast refunds the quota. */
+export async function relayClaimed(
+  deps: RelayDeps,
+  a: AdmittedNew,
+  req: RelayNewRequest,
+  previous: Date | null
+): Promise<RelayOk> {
+  let trxId: string;
+  try {
+    trxId = await broadcastNew(deps, a, req, previous);
+  } catch (error) {
+    await refundQuota(deps.db, a.did, a.kind);
+    throw error;
+  }
+  return recordNew(deps, a, req, trxId);
+}
+
+/** A new root post or reply through the gate the client signed for (root posts: see relayRootPost). */
+export async function relayNew(deps: RelayDeps, req: RelayNewRequest, kind: PostKind, ip: string): Promise<RelayOk> {
+  const admitted = await admitNew(deps, req, kind);
+  await requireCaptcha(deps, req, ip);
+  await consumeNewQuota(deps, admitted.did, kind);
+  let previous: Date | null;
+  try {
+    previous = await claimWithWait(deps, admitted.gate.account, kind);
+  } catch (error) {
+    await refundQuota(deps.db, admitted.did, kind);
+    throw error;
+  }
+  return relayClaimed(deps, admitted, req, previous);
 }
 
 async function ownedPost(deps: RelayDeps, did: string, l1Author: string, permlink: string): Promise<PostRow> {

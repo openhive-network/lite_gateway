@@ -1,9 +1,16 @@
+import { buildLiteReplyRequest, createLiteIdentity, generateKeyPair, MAINNET_CHAIN_ID } from '@hiveio/lite-account';
 import { pino } from 'pino';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { noneCaptcha } from '../src/captcha';
+import type { GatewayConfig } from '../src/config';
 import { createDb, type Db } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
 import { consumeQuota, refundQuota, touchIdentity } from '../src/db/identities';
 import { findPost, markDeleted, markEdited, recordPost } from '../src/db/posts';
+import { pruneEntries } from '../src/db/root-queue';
+import { GatewayError } from '../src/errors';
+import { cancelQueued, postQueued, queueStatus, relayRootPost, type RelayQueued } from '../src/relay/queue';
+import type { RelayDeps, RelayOk } from '../src/relay/service';
 
 /**
  * Runs only against a real database with db/install_app.sh applied:
@@ -104,5 +111,190 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
       { account: 'itest-gate-a', enabled: true },
       { account: 'itest-gate-b', enabled: false }
     ]);
+  });
+});
+
+describe.skipIf(!url)('root-post queue (integration)', () => {
+  let db: Db;
+  const GATE = 'itest-gate-q';
+  const POOL = 'itestq';
+  const gate = { account: GATE, postingWif: generateKeyPair().wif, pool: POOL };
+  const cfg: GatewayConfig = {
+    host: '::',
+    port: 0,
+    publicUrl: '/',
+    dbUrl: url ?? '',
+    hiveApi: 'https://api.hive.blog',
+    chainId: MAINNET_CHAIN_ID,
+    apps: { account: 'lite_account', posts: 'lite_posts' },
+    gates: [gate],
+    maxExpirationMinutes: 60,
+    maxBodyBytes: 65536,
+    rootIntervalS: 300,
+    replyIntervalS: 3,
+    claimWaitMs: 0,
+    quota: { rootPerDay: 10, repliesPerDay: 60 },
+    captcha: { provider: 'none' },
+    enableEdits: true,
+    rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
+    rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 },
+    logLevel: 'silent'
+  };
+  let trx = 0;
+  const deps = (rootQueue: Partial<GatewayConfig['rootQueue']> = {}): RelayDeps => ({
+    cfg: { ...cfg, rootQueue: { ...cfg.rootQueue, ...rootQueue } },
+    db,
+    captcha: noneCaptcha(),
+    log,
+    gates: new Map([[GATE, gate]]),
+    broadcaster: {
+      bridgedComment: async () => `itest-trx-${(trx += 1)}`,
+      deleteComment: async () => 'unused',
+      tombstoneComment: async () => 'unused'
+    }
+  });
+  const users = {
+    q1: { ...createLiteIdentity('itest-q1'), registered: true },
+    q2: { ...createLiteIdentity('itest-q2'), registered: true }
+  };
+
+  const rootPost = (who: keyof typeof users, title: string, rootQueue: Partial<GatewayConfig['rootQueue']> = {}) =>
+    relayRootPost(
+      deps(rootQueue),
+      buildLiteReplyRequest({
+        identity: users[who],
+        gateAccount: GATE,
+        chainId: MAINNET_CHAIN_ID,
+        comment: { parent_author: '', parent_permlink: 'test', title, body: `${title} body`, tags: [] }
+      }).request,
+      '127.0.0.1'
+    );
+  const queued = async (who: keyof typeof users, title: string): Promise<RelayQueued> => {
+    const result = await rootPost(who, title);
+    if (result.ok) throw new Error(`${title} was posted, not queued`);
+    return result;
+  };
+  const freeSlot = () =>
+    db.query(`UPDATE lite_gateway.gateways SET last_root_post_at = now() - interval '301 seconds' WHERE account = $1`, [
+      GATE
+    ]);
+  const rootPostsOf = async (who: keyof typeof users) => {
+    const rows = await db.query<{ root_posts: number }>(
+      `SELECT root_posts FROM lite_gateway.quota_ledger WHERE did = $1 AND day = (now() AT TIME ZONE 'utc')::date`,
+      [`did:lite:itest-${who}`]
+    );
+    return rows[0]?.root_posts;
+  };
+  const cleanup = async () => {
+    await db.query(`DELETE FROM lite_gateway.root_queue WHERE pool = $1`, [POOL]);
+    await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author = $1`, [GATE]);
+    await db.query(`DELETE FROM lite_gateway.gateways WHERE account = $1`, [GATE]);
+    await db.query(`DELETE FROM lite_gateway.quota_ledger WHERE did LIKE 'did:lite:itest-q%'`);
+    await db.query(`DELETE FROM lite_gateway.identities WHERE did LIKE 'did:lite:itest-q%'`);
+  };
+
+  beforeAll(async () => {
+    db = createDb(url ?? '');
+    await cleanup();
+    await syncGateways(db, [gate]);
+    // registered here, so admission never consults the lite_account app (absent from this database)
+    await db.query(
+      `INSERT INTO lite_gateway.identities (did, registered_at) VALUES ('did:lite:itest-q1', now()), ('did:lite:itest-q2', now())`
+    );
+  });
+  afterAll(async () => {
+    await cleanup();
+    await db.end();
+  });
+
+  let first: RelayQueued;
+  let second: RelayQueued;
+
+  it('posts at once while the slot is free, then queues FIFO behind the busy gate', async () => {
+    const direct = await rootPost('q1', 'Direct post');
+    expect(direct).to.include({ ok: true, l1_author: GATE });
+    first = await queued('q1', 'First queued');
+    second = await queued('q2', 'Second queued');
+    expect(Date.parse(first.due_at) - Date.now()).to.be.within(280_000, 301_000);
+    expect(Date.parse(second.due_at) - Date.parse(first.due_at)).to.be.within(299_000, 301_000);
+    expect(await queueStatus(deps(), first.queue_id)).to.include({ state: 'queued', position: 1 });
+    expect(await queueStatus(deps(), second.queue_id)).to.include({ state: 'queued', position: 2 });
+    expect(await rootPostsOf('q1')).to.equal(2);
+  });
+
+  it('reserves the freed gate for the oldest entry only, and refuses everyone else its slot', async () => {
+    await freeSlot();
+    expect(await queueStatus(deps(), second.queue_id)).to.include({ state: 'queued', position: 1 });
+    expect(await queueStatus(deps(), first.queue_id)).to.include({ state: 'ready', gate_account: GATE });
+    const states = await db.query<{ state: string }>(
+      `SELECT state FROM lite_gateway.root_queue WHERE pool = $1 AND state = 'ready'`,
+      [POOL]
+    );
+    expect(states).to.have.length(1);
+    const other = await claimGateway(db, GATE, 'root', 300);
+    expect(other.claimed).to.equal(false);
+    if (!other.claimed) expect(other.availableInS).to.be.within(100, 120);
+    expect((await claimGateway(db, GATE, 'root', 300, second.queue_id)).claimed).to.equal(false);
+    expect((await nextGateway(db, POOL, 'root', 300))?.availableInS).to.be.within(100, 120);
+    // a new post cannot take the reserved slot: it queues behind the waiting entries
+    const overtaking = await queued('q2', 'Overtaking');
+    expect(await queueStatus(deps(), overtaking.queue_id)).to.include({ state: 'queued', position: 2 });
+    await cancelQueued(deps(), overtaking.queue_id);
+  });
+
+  it('expires an unused reservation, refunds it and hands the slot to the next entry', async () => {
+    await db.query(`UPDATE lite_gateway.root_queue SET ready_until = now() - interval '1 second' WHERE queue_id = $1`, [
+      first.queue_id
+    ]);
+    expect(await queueStatus(deps(), second.queue_id)).to.include({ state: 'ready', gate_account: GATE });
+    expect(await queueStatus(deps(), first.queue_id)).to.include({ state: 'expired', reason: 'sign_window_elapsed' });
+    expect(await rootPostsOf('q1')).to.equal(1);
+    await expect(postQueued(deps(), first.queue_id, {})).rejects.toMatchObject({ code: 'queue_expired' });
+
+    const posted: RelayOk = await postQueued(deps(), second.queue_id, {});
+    expect(posted).to.include({ ok: true, l1_author: GATE });
+    expect(await queueStatus(deps(), second.queue_id)).to.include({
+      state: 'done',
+      trx_id: posted.trx_id,
+      permlink: posted.permlink
+    });
+    expect(await findPost(db, GATE, posted.permlink)).to.include({ kind: 'root', did: 'did:lite:itest-q2' });
+    expect((await claimGateway(db, GATE, 'root', 300)).claimed).to.equal(false); // the post took the slot
+  });
+
+  it('cancels from queued and from ready, refunding the quota and releasing the reservation', async () => {
+    const waiting = await queued('q1', 'Cancelled while queued');
+    expect(await rootPostsOf('q1')).to.equal(2);
+    expect(await cancelQueued(deps(), waiting.queue_id)).to.include({ state: 'cancelled', reason: 'cancelled' });
+    expect(await rootPostsOf('q1')).to.equal(1);
+    await expect(cancelQueued(deps(), waiting.queue_id)).rejects.toMatchObject({ code: 'queue_not_ready' });
+
+    const reserved = await queued('q2', 'Cancelled while ready');
+    await freeSlot();
+    expect(await queueStatus(deps(), reserved.queue_id)).to.include({ state: 'ready' });
+    await cancelQueued(deps(), reserved.queue_id);
+    const claim = await claimGateway(db, GATE, 'root', 300);
+    expect(claim.claimed).to.equal(true);
+    if (claim.claimed) await releaseGateway(db, GATE, 'root', claim.previous);
+  });
+
+  it('never queues with depth 0', async () => {
+    const before = await db.query(`SELECT 1 FROM lite_gateway.root_queue WHERE pool = $1`, [POOL]);
+    await rootPost('q1', 'Takes the slot', { depth: 0 });
+    const refused = await rootPost('q1', 'Refused', { depth: 0 }).catch((e: unknown) => e);
+    expect(refused).to.be.instanceOf(GatewayError);
+    expect(refused).to.include({ code: 'pool_busy' });
+    const after = await db.query(`SELECT 1 FROM lite_gateway.root_queue WHERE pool = $1`, [POOL]);
+    expect(after).to.have.length(before.length);
+  });
+
+  it('prunes finished entries after the retention period', async () => {
+    await db.query(
+      `UPDATE lite_gateway.root_queue SET updated_at = now() - interval '25 hours' WHERE pool = $1 AND state <> 'queued'`,
+      [POOL]
+    );
+    expect(await pruneEntries(db, 24)).to.be.greaterThan(0);
+    const left = await db.query<{ state: string }>(`SELECT state FROM lite_gateway.root_queue WHERE pool = $1`, [POOL]);
+    expect(left.map((r) => r.state)).to.not.include.members(['done', 'expired', 'cancelled']);
   });
 });
