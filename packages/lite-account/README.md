@@ -7,7 +7,9 @@ the gateway service and by frontends such as Denser:
   byte-identical to HAF's `hive.l2_transaction_digest`.
 - `keys` / `sign`: Hive-format secp256k1 keys and canonical recoverable signatures.
 - `ops`: builders for the L2 operations of the `lite_account` and `lite_posts` apps.
-- `names` / `permlink`: name grammars (lite and L1) and permlink minting.
+- `names` / `permlink`: name grammars (lite and L1) and permlink minting: a reply gets
+  `re-<parent-author>-<parent-permlink>-<hash6><rand4>`, a root post `<title-slug>-<hash6><rand4>`
+  (just `<hash6><rand4>` when the title has nothing to slug).
 - `reply-flow` / `relay` / `relay-validate`: what the browser builds (replies, posts, edits, deletes),
   what it sends to a gateway, and the gateway's pure validation of it.
 - `tombstone`: the canonical content a gateway blank-edits a deleted comment to when L1 refuses
