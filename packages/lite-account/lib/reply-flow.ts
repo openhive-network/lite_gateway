@@ -12,7 +12,7 @@ import {
   singleKeyAuthority,
   unsignedL2Transaction
 } from './ops.js';
-import { mintReplyPermlink } from './permlink.js';
+import { mintPermlink } from './permlink.js';
 import type { LiteDeleteRequest, LiteEditRequest, LiteReplyRequest } from './relay.js';
 import { tombstoneContent } from './tombstone.js';
 
@@ -64,7 +64,7 @@ export type BuiltLiteReply = { request: LiteReplyRequest; permlink: string; cont
  */
 export function buildLiteReplyRequest(p: BuildLiteReplyParams): BuiltLiteReply {
   const hash = contentHash(p.comment, p.chainId);
-  const permlink = mintReplyPermlink(p.comment.parent_author, p.comment.parent_permlink, hash);
+  const permlink = mintPermlink(p.comment, hash);
   const expiration = l2Expiration(p.expirationMinutes ?? 10, p.nowMs);
   const apps = p.apps ?? DEFAULT_LITE_APP_IDS;
   const attest = signL2Transaction(

@@ -52,6 +52,21 @@ describe('lite reply flow: build → relay validation round-trip', () => {
     expect(request.register_tx).to.equal(undefined);
     expect(validateLiteReply(request, OPTS).permlink).to.equal(request.attest_tx.operations[0]?.args.permlink);
   });
+  it('a root post is named after its title; a reply keeps the re- form', () => {
+    const identity = { ...createLiteIdentity('brave-otter-4823', OPTS.nowMs), registered: true };
+    const root = { parent_author: '', parent_permlink: 'lite-test', title: 'A lite root post', body: 'b', tags: [] };
+    const { request, permlink } = buildLiteReplyRequest({
+      identity,
+      gateAccount: 'gate1',
+      chainId: MAINNET_CHAIN_ID,
+      comment: root,
+      nowMs: OPTS.nowMs
+    });
+    expect(permlink).to.match(/^a-lite-root-post-[a-z0-9]{10}$/);
+    expect(request.attest_tx.operations[0]?.args.permlink).to.equal(permlink);
+    expect(validateLiteReply(request, OPTS).permlink).to.equal(permlink);
+    expect(build(true).permlink).to.match(/^re-alice-hello-world-/);
+  });
   it('builds in a test namespace and only validates against the same namespace', () => {
     const apps = { account: 'lite_account_test', posts: 'lite_posts_test' };
     const identity = createLiteIdentity('brave-otter-4823', OPTS.nowMs);
