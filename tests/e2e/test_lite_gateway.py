@@ -13,8 +13,12 @@ Scenarios:
                   register_account and attest_post -> lite_account knows the name,
                   lite_posts indexes the comment and attests it under did:lite:<name>.
   second reply  : the registered identity replies again without register_tx.
-  root post     : /post makes a root post; an immediate second root post is refused by the
-                  gateway with pool_busy (hived's 5-minute root interval) before reaching L1.
+  root post     : /post makes a root post (hived's root interval is shortened to 20 s here).
+  root queue    : an immediate second root post is queued (202); the client waits, the gate
+                  is reserved for it once its slot frees, the client re-signs (its 30 s
+                  attestation is too short to reuse) and the post lands. A third is queued and
+                  cancelled (quota refunded); a fourth turns ready, is left unsigned and
+                  expires (sign_window_elapsed).
   edit          : /edit re-posts a reply with new content + attestation -> lite_posts moves
                   current_hash and the attestation stays current.
   delete        : /delete of a root post without replies or votes -> L1 delete_comment
@@ -41,6 +45,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
@@ -58,6 +63,11 @@ LA_SCHEMA, LP_SCHEMA = "lite_account", "lite_posts"
 LA = os.getenv("LITE_ACCOUNT_APP_ID", LA_SCHEMA)
 LP = os.getenv("LITE_POSTS_APP_ID", LP_SCHEMA)
 GATE = "gate1"
+# hived's min_root_comment_interval for this chain. The gateway's own interval is longer: hived
+# measures from head-block time, which trails the gateway's clock by up to one block (3 s).
+HIVED_ROOT_INTERVAL_S = 20
+ROOT_INTERVAL_S = 25
+SIGN_WINDOW_S = 15
 
 
 # --------------------------------------------------------------------------- #
@@ -150,6 +160,12 @@ class Gateway:
         except json.JSONDecodeError as e:
             raise RuntimeError(f"client output not JSON (rc={res.returncode}): {out}\n{res.stderr}") from e
 
+    def start_client(self, *args: str) -> QueuedClient:
+        return QueuedClient(subprocess.Popen(
+            ["node", str(GATEWAY_APP_DIR / "dist" / "cli" / "client.mjs"), *args, "--gateway", self.url],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ))
+
     def stop(self) -> None:
         if self.proc.poll() is None:
             self.proc.terminate()
@@ -158,6 +174,41 @@ class Gateway:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
         self.log.close()
+
+
+class QueuedClient:
+    """A `post` that waits for its queue entry: the ticket and the client's events arrive as JSON
+    lines on stderr while it waits, the result on stdout when it is done."""
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+
+    def event(self) -> dict:
+        assert self.proc.stderr is not None
+        line = self.proc.stderr.readline()
+        if not line:
+            out, err = self.proc.communicate(timeout=10)
+            raise RuntimeError(f"client ended without an event (rc={self.proc.returncode}): {out}\n{err}")
+        return json.loads(line)
+
+    def result(self, timeout: float) -> tuple[int, dict, list[dict]]:
+        out, err = self.proc.communicate(timeout=timeout)
+        events = [json.loads(line) for line in err.splitlines() if line.startswith("{")]
+        return self.proc.returncode, json.loads(out), events
+
+
+def seconds_until(iso: str) -> float:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp() - time.time()
+
+
+def wait_for_state(gw: Gateway, queue_id: str, state: str, timeout: float) -> dict:
+    deadline = time.time() + timeout
+    while True:
+        rc, entry = gw.client("queue-status", "--id", queue_id)
+        assert rc == 0, entry
+        if entry["state"] == state or time.time() > deadline:
+            return entry
+        time.sleep(1)
 
 
 # --------------------------------------------------------------------------- #
@@ -192,11 +243,17 @@ def attested_did(session, l1_author: str, permlink: str):
 # test
 # --------------------------------------------------------------------------- #
 def test_lite_gateway_e2e(haf_node, tmp_path: Path):
+    # a short root interval, so a real queue cycle fits in the run
+    chain_specs = tt.AlternateChainSpecs(
+        genesis_time=int(tt.Time.now(serialize=False).timestamp()),
+        hardfork_schedule=[tt.HardforkSchedule(hardfork=28, block_num=1)],
+        min_root_comment_interval=HIVED_ROOT_INTERVAL_S,
+    )
     init_node = tt.InitNode()
     apply_block_log_type_to_monolithic_workaround(init_node)
-    init_node.run()
+    init_node.run(alternate_chain_specs=chain_specs)
     connect_nodes(init_node, haf_node)
-    haf_node.run(wait_for_live=True)
+    haf_node.run(wait_for_live=True, alternate_chain_specs=chain_specs)
     session = haf_node.session
     install_apps(haf_node.database_url)
 
@@ -235,6 +292,9 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
         # 10 min) would answer rate_limited from the sixth call on
         "LITE_GATEWAY_RATE_LIMIT_IP": "1000",
         "LITE_GATEWAY_RATE_LIMIT_CLIENT": "1000",
+        "LITE_GATEWAY_ROOT_INTERVAL_S": str(ROOT_INTERVAL_S),
+        "LITE_GATEWAY_QUEUE_SIGN_WINDOW_S": str(SIGN_WINDOW_S),
+        "LITE_GATEWAY_QUEUE_TICK_MS": "1000",
         "LITE_GATEWAY_LOG_LEVEL": "debug",
     }
     gw = Gateway(tmp_path, env, tmp_path / "gateway.log")
@@ -282,24 +342,66 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert rc == 0 and r2["ok"] is True, r2
     assert r2["permlink"] != r1["permlink"]
 
-    # ---- a root post through /post, then pool_busy for an immediate second one ----
+    # ---- a root post through /post; an immediate second one goes through the queue ----
+    _, info = gw.client("info")
+    assert info["limits"]["root_queue"] == {"depth": 50, "max_wait_s": 3600, "sign_window_s": SIGN_WINDOW_S}, info
     rc, p1 = gw.client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
                        "--title", "a lite root post", "--body", "root body", "--tags", "test,lite")
     assert rc == 0 and p1["ok"] is True, p1
     assert p1["permlink"].startswith("a-lite-root-post-"), p1
     assert r1["permlink"].startswith("re-") and r2["permlink"].startswith("re-"), (r1, r2)
-    rc, p2 = gw.client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
-                       "--title", "too soon", "--body", "root body 2")
-    assert rc == 1 and p2["ok"] is False and p2["code"] == "pool_busy", p2
+    # a 30 s attestation: by the time gate1 frees it is too close to expiry for the gateway to
+    # reuse, so the client re-signs for the reserved gate
+    waiting = gw.start_client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
+                              "--title", "a queued root post", "--body", "root body 2", "--expiration-min", "0.5")
+    ticket = waiting.event()
+    assert ticket["code"] == "queued" and ticket["state"] == "queued" and ticket["position"] == 1, ticket
+    assert 10 <= seconds_until(ticket["due_at"]) <= ROOT_INTERVAL_S + 2, ticket
+    rc, status = gw.client("queue-status", "--id", ticket["queue_id"])
+    assert rc == 0 and status["state"] == "queued" and status["position"] == 1, status
+    rc, p2, events = waiting.result(timeout=ROOT_INTERVAL_S + SIGN_WINDOW_S + 30)
+    assert rc == 0 and p2["ok"] is True and p2["l1_author"] == GATE, (p2, events)
+    assert {"event": "resign", "gate_account": GATE} in events, events
+    assert p2["permlink"].startswith("a-queued-root-post-"), p2
+    rc, status = gw.client("queue-status", "--id", ticket["queue_id"])
+    assert status["state"] == "done" and status["trx_id"] == p2["trx_id"], status
+
+    # ---- a third root post is queued and cancelled: its quota comes back ----
+    rc, t3 = gw.client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
+                       "--title", "cancelled root post", "--body", "root body 3", "--no-wait")
+    assert rc == 0 and t3["code"] == "queued" and t3["position"] == 1, t3
+    rc, status = gw.client("queue-status", "--id", t3["queue_id"])
+    assert rc == 0 and status["state"] == "queued" and status["position"] == 1, status
+    rc, cancelled = gw.client("queue-cancel", "--id", t3["queue_id"])
+    assert rc == 0 and cancelled["state"] == "cancelled" and cancelled["reason"] == "cancelled", cancelled
+    assert scalar(session, "SELECT root_posts FROM lite_gateway.quota_ledger WHERE did='did:lite:alice' "
+                           "ORDER BY day DESC LIMIT 1") == 2
+    rc, again = gw.client("queue-cancel", "--id", t3["queue_id"])
+    assert rc == 1 and again["code"] == "queue_not_ready", again
+
+    # ---- a fourth turns ready on gate1, is never signed, and expires ----
+    rc, t4 = gw.client("post", "--identity", str(alice), "--name", "alice", "--category", "test",
+                       "--title", "abandoned root post", "--body", "root body 4", "--no-wait")
+    assert rc == 0 and t4["code"] == "queued", t4
+    ready = wait_for_state(gw, t4["queue_id"], "ready", timeout=ROOT_INTERVAL_S + 10)
+    assert ready["state"] == "ready" and ready["gate_account"] == GATE, ready
+    time.sleep(max(0.0, seconds_until(ready["ready_until"])) + 3)
+    rc, expired = gw.client("queue-status", "--id", t4["queue_id"])
+    assert expired["state"] == "expired" and expired["reason"] == "sign_window_elapsed", expired
 
     settle(init_node, haf_node)
     assert attested_did(session, GATE, r2["permlink"]) == "did:lite:alice"
     assert attested_did(session, GATE, p1["permlink"]) == "did:lite:alice"
-    assert scalar(session, "SELECT kind FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
-                  a=GATE, p=p1["permlink"]) == "root"
+    assert attested_did(session, GATE, p2["permlink"]) == "did:lite:alice"
+    assert scalar(session, "SELECT 1 FROM lite_posts.bridge_posts WHERE l1_author=:a AND permlink=:p",
+                  a=GATE, p=p2["permlink"]) == 1
+    for post in (p1, p2):
+        assert scalar(session, "SELECT kind FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
+                      a=GATE, p=post["permlink"]) == "root"
+    # p1 and p2; the cancelled and the expired post were refunded
     assert scalar(session, "SELECT root_posts FROM lite_gateway.quota_ledger WHERE did='did:lite:alice' "
-                           "ORDER BY day DESC LIMIT 1") == 1
-    assert scalar(session, "SELECT count(*) FROM lite_posts.l2_receipts WHERE status='applied'") >= 4  # gate + 3 attests
+                           "ORDER BY day DESC LIMIT 1") == 2
+    assert scalar(session, "SELECT count(*) FROM lite_posts.l2_receipts WHERE status='applied'") >= 5  # gate + 4 attests
 
     # ---- a second identity cannot take a registered lite name or an L1 name ----
     rc, avail = gw.client("availability", "--name", "alice")

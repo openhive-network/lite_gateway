@@ -102,11 +102,60 @@ const relayError = {
         'name_taken',
         'captcha_required',
         'captcha_failed',
-        'edits_disabled'
+        'edits_disabled',
+        'queue_not_ready',
+        'queue_resign_required',
+        'queue_expired'
       ]
     },
     message: { type: 'string' },
     retry_after_s: { type: 'integer', description: "present with pool_busy: seconds until the account's slot frees" }
+  }
+};
+
+const relayQueued = {
+  type: 'object',
+  description: 'The root post is queued: the gate slot was taken. Poll GET /queue/{queue_id}.',
+  required: ['ok', 'code', 'message', 'queue_id', 'due_at', 'retry_after_s'],
+  properties: {
+    ok: { type: 'boolean', enum: [false] },
+    code: { type: 'string', enum: ['queued'] },
+    message: { type: 'string' },
+    queue_id: {
+      type: 'string',
+      format: 'uuid',
+      description: 'the ticket: whoever holds it can post or cancel the entry; keep it private'
+    },
+    due_at: { type: 'string', format: 'date-time', description: 'estimate of when a gate is reserved for it' },
+    retry_after_s: { type: 'integer', description: 'seconds until due_at' }
+  }
+};
+
+const queueEntry = {
+  type: 'object',
+  required: ['ok', 'id', 'state', 'due_at'],
+  properties: {
+    ok: { type: 'boolean', enum: [true] },
+    id: { type: 'string', format: 'uuid' },
+    state: {
+      type: 'string',
+      enum: ['queued', 'ready', 'done', 'expired', 'cancelled'],
+      description:
+        'queued: waiting (FIFO per pool). ready: gate_account is reserved until ready_until; sign attest_post for it and POST /queue/{id}/post. done: posted. expired / cancelled: see reason'
+    },
+    due_at: { type: 'string', format: 'date-time', description: 'estimate, refreshed on every poll while queued' },
+    position: { type: 'integer', description: 'queued: 1 = next in line' },
+    retry_after_s: { type: 'integer', description: 'queued: seconds until due_at' },
+    gate_account: { type: 'string', description: 'ready: the reserved gate account' },
+    ready_until: { type: 'string', format: 'date-time', description: 'ready: end of the sign window' },
+    trx_id: { type: 'string', description: 'done' },
+    l1_author: { type: 'string', description: 'done' },
+    permlink: { type: 'string', description: 'done' },
+    reason: {
+      type: 'string',
+      enum: ['sign_window_elapsed', 'wait_exceeded', 'cancelled'],
+      description: 'expired / cancelled'
+    }
   }
 };
 
@@ -138,6 +187,17 @@ const errorResponses = {
   }
 };
 
+const queueErrors = {
+  '404': {
+    description: 'unknown queue id',
+    content: { 'application/json': { schema: ref('RelayError') } }
+  },
+  '409': {
+    description: 'queue_not_ready: the entry is not in a state for this (the message names it)',
+    content: { 'application/json': { schema: ref('RelayError') } }
+  }
+};
+
 const relayResponses = {
   '200': { description: 'broadcast', content: { 'application/json': { schema: ref('RelayOk') } } },
   ...errorResponses
@@ -162,7 +222,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
         'gate accounts that pay the resource credits. Clients build and sign L2 transactions with @hiveio/lite-account.'
     },
     servers: [{ url: publicUrl, description: 'this gateway' }],
-    tags: [{ name: 'info' }, { name: 'relay' }, { name: 'health' }],
+    tags: [{ name: 'info' }, { name: 'relay' }, { name: 'queue' }, { name: 'health' }],
     paths: {
       '/info': {
         get: {
@@ -224,9 +284,63 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
         post: {
           tags: ['relay'],
           summary: 'Relay a root post',
-          description: NEW_POST_DESCRIPTION,
+          description:
+            NEW_POST_DESCRIPTION +
+            " When that account's root slot is taken the post is queued (202, unless the pool's queue is full, the estimated wait exceeds the limit or the queue is off: then 503 pool_busy); see /queue/{id}.",
           requestBody: jsonBody('RelayNewRequest'),
-          responses: relayResponses
+          responses: {
+            ...relayResponses,
+            '202': { description: 'queued', content: { 'application/json': { schema: ref('RelayQueued') } } }
+          }
+        }
+      },
+      '/queue/{id}': {
+        get: {
+          tags: ['queue'],
+          summary: 'State of a queued root post',
+          description:
+            "Each poll runs the scheduler for the entry's pool: when a gate frees, the oldest queued entry is reserved it for the sign window (state ready).",
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: {
+            '200': { description: 'ok', content: { 'application/json': { schema: ref('QueueEntry') } } },
+            '404': queueErrors['404']
+          }
+        },
+        delete: {
+          tags: ['queue'],
+          summary: 'Cancel a queued root post',
+          description: 'From queued or ready: releases a reservation and refunds the quota.',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: {
+            '200': { description: 'cancelled', content: { 'application/json': { schema: ref('QueueEntry') } } },
+            ...queueErrors
+          }
+        }
+      },
+      '/queue/{id}/post': {
+        post: {
+          tags: ['queue'],
+          summary: 'Post a ready queued root post',
+          description:
+            'Body: the request re-signed for the reserved gate_account (same attester, exactly the same comment; register_tx if the identity is still unregistered), or {} to reuse the queued request, which works only if its attest_post names gate_account and expires more than 30 s from now (queue_resign_required otherwise). A failed broadcast keeps the entry ready until ready_until, so the client may retry.',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': { schema: { oneOf: [ref('RelayNewRequest'), { type: 'object', maxProperties: 0 }] } }
+            }
+          },
+          responses: {
+            ...relayResponses,
+            '409': {
+              description: 'queue_not_ready (the message names the state) or queue_resign_required',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            },
+            '410': {
+              description: 'queue_expired: the sign window or the wait ran out',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
         }
       },
       '/edit': {
@@ -352,6 +466,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           }
         },
         RelayOk: relayOk,
+        RelayQueued: relayQueued,
+        QueueEntry: queueEntry,
         RelayDeleted: relayDeleted,
         RelayError: relayError,
         Info: {
@@ -370,7 +486,16 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
                 root_posts_per_day: { type: 'integer' },
                 replies_per_day: { type: 'integer' },
                 max_body_bytes: { type: 'integer' },
-                max_expiration_minutes: { type: 'integer' }
+                max_expiration_minutes: { type: 'integer' },
+                root_queue: {
+                  type: 'object',
+                  description: 'the root-post queue; depth 0 = this gateway never queues (pool_busy instead)',
+                  properties: {
+                    depth: { type: 'integer' },
+                    max_wait_s: { type: 'integer' },
+                    sign_window_s: { type: 'integer' }
+                  }
+                }
               }
             },
             features: {
@@ -399,7 +524,12 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
                   enabled: { type: 'boolean' },
                   accepts_new: { type: 'boolean' },
                   last_root_post_at: { type: ['string', 'null'], format: 'date-time' },
-                  last_reply_at: { type: ['string', 'null'], format: 'date-time' }
+                  last_reply_at: { type: ['string', 'null'], format: 'date-time' },
+                  reserved_until: {
+                    type: ['string', 'null'],
+                    format: 'date-time',
+                    description: 'the root-post queue has reserved this account for a queued post until then'
+                  }
                 }
               }
             }

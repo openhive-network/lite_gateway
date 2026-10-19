@@ -73,9 +73,20 @@ table in the HAF repo lists the remaining open ones.
   that migration have no recorded parent and cannot be tombstoned; their refusal is surfaced.
 - `posts.delete_mode` (`l1_delete` | `tombstone`) records which path a delete took.
 
+## Root-post queue: re-sign at dequeue (2026-10-19)
+
+- A root post whose gate slot is taken is queued per pool (FIFO) instead of refused; when a
+  gate frees it is reserved for the head entry for a short sign window and the **client
+  re-signs** its attestation for that gate (plan §0.3, §6 #5). The gateway never needs a
+  long-validity attestation; it reuses the original one only if it already names the
+  reserved gate and has more than 30 s left.
+- The content cannot change between queueing and posting: a re-signed request must carry the
+  same content hash. The permlink may change (it is minted at signing).
+- Migration 0003 replaces the never-used 0001 `root_queue` table. Details in
+  `docs/architecture.md`, "Root-post queue".
+
 ## Still open
 
-- Queue for root posts (re-sign at dequeue vs long validity): `root_queue` exists, unused.
 - Authority lookups against the lite_account app from the service (lets any current posting
   key edit, not only the attesting device key).
 - Tiered pools: modelled as several pools; promotion rules not written.
