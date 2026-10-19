@@ -37,7 +37,7 @@ binding is permanent for edits and deletes.
 | GET    | `/queue/{id}`                      | state of a queued root post                                                        |
 | POST   | `/queue/{id}/post`                 | post a `ready` queued root post (re-signed request, or `{}`)                       |
 | DELETE | `/queue/{id}`                      | cancel a queued root post                                                          |
-| GET    | `/health`                          | process / database / app schemas                                                   |
+| GET    | `/health`                          | database, app schemas, hived, per-pool posting readiness                           |
 | GET    | `/sync-status`                     | `{ last_block_num, last_block_time }` of the `lite_posts` context                  |
 
 Request and response bodies for `/reply` are byte-compatible with the Denser v0 relay
@@ -97,6 +97,61 @@ sign_window_s }`; `depth: 0` means this gateway never queues.
   `broadcast_failed`.
 - `LITE_GATEWAY_ENABLE_EDITS` (default `true`) is the operator kill switch: `false` answers
   `edits_disabled` (501) on both routes.
+
+## Health and the posting preflight
+
+`GET /health` answers in one round trip from the database and a cached hived probe:
+
+```json
+{
+  "status": "ok",
+  "database": true,
+  "apps": { "lite_account": true, "lite_posts": true },
+  "gateways": 1,
+  "hived": { "ok": true, "head_block_age_s": 4, "stale": false },
+  "pools": {
+    "default": {
+      "reply": { "ready": true, "available_in_s": 0 },
+      "root": {
+        "ready": false,
+        "available_in_s": 212,
+        "queue_len": 3,
+        "queue_depth": 50,
+        "can_queue": true,
+        "queue_wait_s": 815
+      }
+    }
+  }
+}
+```
+
+- `database`, `apps`, `gateways` (enabled gate accounts) are what haf_api_node's healthchecks
+  read; they keep their meaning.
+- `hived`: the hived API the relay broadcasts through (`LITE_GATEWAY_HIVE_API`), probed with
+  `get_dynamic_global_properties` at most every 15 s, never on the request path (a request
+  returns the last result and starts a new probe when it is older). `head_block_age_s` is as
+  of that probe; `stale` (head older than 60 s) is reported but does not degrade `status`.
+  `ok: false` carries `error`.
+- `pools.<pool>` for every pool in the configuration, computed from the same selection as
+  `GET /gates/next`: `reply.ready` / `root.ready` — a gate of the pool takes that kind of post
+  now (`available_in_s` 0; `null` when the pool has no gate that accepts new posts). A root post
+  is not `ready` while entries wait in the queue (a freed gate goes to the oldest one).
+  `root.can_queue` — the root queue would take a new post now (`queue_len` below
+  `queue_depth` and the estimated wait `queue_wait_s` within `max_wait_s`).
+- `status`: `ok` when the database is up, both app relations are readable, hived answered
+  and at least one pool has `reply.ready` or `root.can_queue`; `degraded` otherwise (the
+  sections say why); `down` with HTTP 503 only when the database is unreachable.
+
+A frontend's preflight (Denser: before opening the editor and again before submit) keys on
+`status === 'ok'`, then on its pool: `reply.ready` for a reply; `root.ready` for a root post
+that goes out at once, else `root.can_queue` (tell the user it will queue for about
+`queue_wait_s` seconds). `GET /info` / `GET /api/lite-reply` stay static configuration.
+
+Known gap: resource-credit exhaustion of a gate account is not detected; the gateway does
+not track RC, so a pool can report ready and its broadcast still fail (`broadcast_failed`).
+
+`lite-gateway-client health --gateway URL` prints the response and exits non-zero unless
+`status` is `ok`.
 
 ## Through haf_api_node
 

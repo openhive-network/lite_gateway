@@ -1,6 +1,6 @@
 import { buildLiteReplyRequest, createLiteIdentity, generateKeyPair, MAINNET_CHAIN_ID } from '@hiveio/lite-account';
 import { pino } from 'pino';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { noneCaptcha } from '../src/captcha';
 import type { GatewayConfig } from '../src/config';
 import { createDb, type Db } from '../src/db/client';
@@ -10,6 +10,7 @@ import { findPost, markDeleted, markEdited, recordPost } from '../src/db/posts';
 import { pruneEntries } from '../src/db/root-queue';
 import { GatewayError } from '../src/errors';
 import { cancelQueued, postQueued, queueStatus, relayRootPost, type RelayQueued } from '../src/relay/queue';
+import { readiness } from '../src/relay/readiness';
 import type { RelayDeps, RelayOk } from '../src/relay/service';
 
 /**
@@ -296,5 +297,126 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     expect(await pruneEntries(db, 24)).to.be.greaterThan(0);
     const left = await db.query<{ state: string }>(`SELECT state FROM lite_gateway.root_queue WHERE pool = $1`, [POOL]);
     expect(left.map((r) => r.state)).to.not.include.members(['done', 'expired', 'cancelled']);
+  });
+});
+
+describe.skipIf(!url)('pool readiness (integration)', () => {
+  let db: Db;
+  const POOL = 'itesth';
+  const EMPTY = 'itesth-empty';
+  const gates = [
+    { account: 'itest-gate-h1', postingWif: 'x', pool: POOL },
+    { account: 'itest-gate-h2', postingWif: 'x', pool: POOL }
+  ];
+  const cfg = (rootQueue: Partial<GatewayConfig['rootQueue']> = {}): GatewayConfig => ({
+    host: '::',
+    port: 0,
+    publicUrl: '/',
+    dbUrl: url ?? '',
+    hiveApi: 'https://api.hive.blog',
+    chainId: MAINNET_CHAIN_ID,
+    apps: { account: 'lite_account', posts: 'lite_posts' },
+    gates: [...gates, { account: 'itest-gate-h0', postingWif: 'x', pool: EMPTY }],
+    maxExpirationMinutes: 60,
+    maxBodyBytes: 65536,
+    rootIntervalS: 300,
+    replyIntervalS: 3,
+    claimWaitMs: 0,
+    quota: { rootPerDay: 10, repliesPerDay: 60 },
+    captcha: { provider: 'none' },
+    enableEdits: true,
+    rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
+    rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24, ...rootQueue },
+    logLevel: 'silent'
+  });
+  const seed = async (sql: string, params: unknown[] = []) => {
+    await db.query(sql, params);
+  };
+  const enqueue = (state: 'queued' | 'ready', gate?: string, readyForS = 60) =>
+    seed(
+      `INSERT INTO lite_gateway.root_queue (did, pool, request, permlink, content_hash, due_at, state, gate_account, ready_at, ready_until)
+       VALUES ('did:lite:itest-h', $1, '{}', 'p', '\\x00', now(), $2, $3,
+               CASE WHEN $2 = 'ready' THEN now() END, CASE WHEN $2 = 'ready' THEN now() + make_interval(secs => $4) END)`,
+      [POOL, state, gate ?? null, readyForS]
+    );
+  const cleanup = async () => {
+    await seed(`DELETE FROM lite_gateway.root_queue WHERE pool = $1`, [POOL]);
+    await seed(`DELETE FROM lite_gateway.gateways WHERE account LIKE 'itest-gate-h%'`);
+  };
+
+  beforeAll(async () => {
+    db = createDb(url ?? '');
+    await cleanup();
+  });
+  beforeEach(async () => {
+    await cleanup();
+    // the empty pool's account is configured but has no row: its pool offers no gate
+    await syncGateways(db, gates);
+  });
+  afterAll(async () => {
+    await cleanup();
+    await db.end();
+  });
+
+  it('is ready for both kinds while a gate is free', async () => {
+    const pools = await readiness(db, cfg());
+    expect(pools[POOL]).to.deep.equal({
+      reply: { ready: true, available_in_s: 0 },
+      root: { ready: true, available_in_s: 0, queue_len: 0, queue_depth: 50, can_queue: true, queue_wait_s: 0 }
+    });
+  });
+
+  it('offers nothing when every gate is closed to new posts, nor in a pool without gates', async () => {
+    await seed(`UPDATE lite_gateway.gateways SET accepts_new = FALSE WHERE pool = $1`, [POOL]);
+    const pools = await readiness(db, cfg());
+    for (const pool of [POOL, EMPTY]) {
+      expect(pools[pool]).to.deep.equal({
+        reply: { ready: false, available_in_s: null },
+        root: {
+          ready: false,
+          available_in_s: null,
+          queue_len: 0,
+          queue_depth: 50,
+          can_queue: false,
+          queue_wait_s: null
+        }
+      });
+    }
+  });
+
+  it('waits out the interval of the gate that frees soonest, and the queue takes the post meanwhile', async () => {
+    await seed(`UPDATE lite_gateway.gateways SET last_root_post_at = now() - interval '100 seconds', last_reply_at = now()
+                 WHERE account = 'itest-gate-h1'`);
+    await seed(`UPDATE lite_gateway.gateways SET accepts_new = FALSE WHERE account = 'itest-gate-h2'`);
+    const pool = (await readiness(db, cfg()))[POOL];
+    expect(pool?.reply.ready).to.equal(false);
+    expect(pool?.reply.available_in_s).to.be.within(1, 3);
+    expect(pool?.root).to.include({ ready: false, can_queue: true, queue_len: 0 });
+    expect(pool?.root.available_in_s).to.be.within(195, 200);
+    expect(pool?.root.queue_wait_s).to.be.within(195, 200);
+  });
+
+  it('does not offer a root slot the queue has reserved, nor one a queued entry is owed', async () => {
+    await seed(`UPDATE lite_gateway.gateways SET accepts_new = FALSE WHERE account = 'itest-gate-h2'`);
+    await enqueue('ready', 'itest-gate-h1', 60);
+    const reserved = (await readiness(db, cfg()))[POOL];
+    expect(reserved?.reply).to.deep.equal({ ready: true, available_in_s: 0 });
+    expect(reserved?.root).to.include({ ready: false, queue_len: 1 });
+    expect(reserved?.root.available_in_s).to.be.within(55, 60);
+
+    await seed(`DELETE FROM lite_gateway.root_queue WHERE pool = $1`, [POOL]);
+    await enqueue('queued');
+    expect((await readiness(db, cfg()))[POOL]?.root).to.include({ ready: false, available_in_s: 0, queue_len: 1 });
+  });
+
+  it('cannot queue once the queue is at its depth, or when the queue is off', async () => {
+    await seed(`UPDATE lite_gateway.gateways SET last_root_post_at = now() WHERE pool = $1`, [POOL]);
+    await enqueue('queued');
+    await enqueue('queued');
+    const full = (await readiness(db, cfg({ depth: 2 })))[POOL]?.root;
+    expect(full).to.include({ ready: false, queue_len: 2, queue_depth: 2, can_queue: false, queue_wait_s: null });
+    expect((await readiness(db, cfg({ depth: 3 })))[POOL]?.root).to.include({ can_queue: true });
+    expect((await readiness(db, cfg({ depth: 3, maxWaitS: 60 })))[POOL]?.root).to.include({ can_queue: false });
+    expect((await readiness(db, cfg({ depth: 0 })))[POOL]?.root).to.include({ can_queue: false, queue_depth: 0 });
   });
 });

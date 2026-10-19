@@ -2,6 +2,7 @@ import { buildApp } from './app';
 import { createCaptcha } from './captcha';
 import { createBroadcaster } from './chain/bridge';
 import { connectChain } from './chain/hive';
+import { createHivedProbe } from './chain/hived-probe';
 import { ensureGateRegistered } from './chain/register-gate';
 import { loadConfig, type GateKey } from './config';
 import { createDb } from './db/client';
@@ -36,7 +37,9 @@ async function main(): Promise<void> {
     log,
     gates
   };
-  const app = await buildApp(deps);
+  const hived = createHivedProbe(cfg.hiveApi);
+  hived.status(); // the first probe, so /health has a result before its first request
+  const app = await buildApp(deps, hived);
   await app.listen({ host: cfg.host, port: cfg.port });
   const stopRootQueue = cfg.rootQueue.depth > 0 ? startRootQueue(deps) : () => undefined;
   log.info(
