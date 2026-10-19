@@ -90,6 +90,22 @@ async function estimateFor(db: Queryable, cfg: GatewayConfig, pool: string, posi
   return estimateDueAt(gates, position, cfg.rootIntervalS, Date.now());
 }
 
+/**
+ * When a new entry of the pool's queue would be due, if the queue takes one now: its depth
+ * (`counts.active`) is below the configured depth and the estimated wait within max_wait_s.
+ */
+export async function admissibleDueAt(
+  db: Queryable,
+  cfg: GatewayConfig,
+  pool: string,
+  counts: { active: number; queued: number }
+): Promise<Date | undefined> {
+  if (counts.active >= cfg.rootQueue.depth) return undefined;
+  const dueAt = await estimateFor(db, cfg, pool, counts.queued + 1);
+  if (!dueAt || dueAt.getTime() - Date.now() > cfg.rootQueue.maxWaitS * 1000) return undefined;
+  return dueAt;
+}
+
 function secondsUntil(at: Date, nowMs = Date.now()): number {
   return Math.max(1, Math.ceil((at.getTime() - nowMs) / 1000));
 }
@@ -122,10 +138,8 @@ async function enqueue(deps: RelayDeps, a: AdmittedNew, req: RelayNewRequest): P
   const pool = a.gate.pool;
   const entry = await deps.db.withTransaction(async (tx) => {
     await lockPool(tx, pool);
-    const counts = await countEntries(tx, pool);
-    if (counts.active >= cfg.rootQueue.depth) return undefined;
-    const dueAt = await estimateFor(tx, cfg, pool, counts.queued + 1);
-    if (!dueAt || dueAt.getTime() - Date.now() > cfg.rootQueue.maxWaitS * 1000) return undefined;
+    const dueAt = await admissibleDueAt(tx, cfg, pool, await countEntries(tx, pool));
+    if (!dueAt) return undefined;
     const queueId = await insertEntry(tx, {
       did: a.did,
       pool,
