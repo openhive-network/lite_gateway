@@ -16,9 +16,10 @@ Scenarios:
   root post     : /post makes a root post (hived's root interval is shortened to 20 s here).
   root queue    : an immediate second root post is queued (202); the client waits, the gate
                   is reserved for it once its slot frees, the client re-signs (its 30 s
-                  attestation is too short to reuse) and the post lands. A third is queued and
-                  cancelled (quota refunded); a fourth turns ready, is left unsigned and
-                  expires (sign_window_elapsed).
+                  attestation is too short to reuse) and the post lands. A third is queued
+                  (/health: replies ready, root not ready but queueable) and cancelled (quota
+                  refunded); a fourth turns ready, is left unsigned and expires
+                  (sign_window_elapsed).
   edit          : /edit re-posts a reply with new content + attestation -> lite_posts moves
                   current_hash and the attestation stays current.
   delete        : /delete of a root post without replies or votes -> L1 delete_comment
@@ -372,6 +373,14 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert rc == 0 and t3["code"] == "queued" and t3["position"] == 1, t3
     rc, status = gw.client("queue-status", "--id", t3["queue_id"])
     assert rc == 0 and status["state"] == "queued" and status["position"] == 1, status
+    # the posting preflight: replies go out at once, a root post would queue behind this one
+    rc, health = gw.client("health")
+    assert rc == 0 and health["status"] == "ok", health
+    assert health["hived"]["ok"] is True, health
+    pool = health["pools"]["default"]
+    assert pool["reply"]["ready"] is True, health
+    assert pool["root"]["ready"] is False and pool["root"]["queue_len"] >= 1, health
+    assert pool["root"]["can_queue"] is True and pool["root"]["queue_depth"] == 50, health
     rc, cancelled = gw.client("queue-cancel", "--id", t3["queue_id"])
     assert rc == 0 and cancelled["state"] == "cancelled" and cancelled["reason"] == "cancelled", cancelled
     assert scalar(session, "SELECT root_posts FROM lite_gateway.quota_ledger WHERE did='did:lite:alice' "
