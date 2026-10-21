@@ -8,6 +8,7 @@ import {
   postLiteQueued,
   postLiteReply,
   postLiteRootPost,
+  relayL2,
   type LiteDeleteRequest,
   type LiteEditRequest,
   type LiteReplyRequest
@@ -231,5 +232,28 @@ describe('queue entry calls', () => {
     const fetchSpy = stubFetch(jsonResponse(cancelled));
     expect(await cancelLiteQueued('https://relay.example', QUEUE_ID)).to.deep.equal(cancelled);
     expect(fetchSpy).toHaveBeenCalledWith(`https://relay.example/queue/${QUEUE_ID}`, { method: 'DELETE' });
+  });
+});
+
+describe('relayL2', () => {
+  it("POSTs { tx, client_id } to the gateway's /l2 and resolves with the gate's trx, or rejects with its code", async () => {
+    const relayed = { ok: true, trx_id: 'abc', gate: 'gate1', app: 'lite_social' };
+    const fetchSpy = stubFetch(jsonResponse(relayed, 202));
+    const tx = REQUEST.attest_tx;
+    expect(await relayL2('https://relay.example/', tx, 'c1')).to.deep.equal(relayed);
+    expect(fetchSpy).toHaveBeenCalledWith('https://relay.example/l2', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tx, client_id: 'c1' })
+    });
+    fetchSpy.mockResolvedValue(jsonResponse({ ok: false, code: 'auth_failed', message: 'not the posting key' }, 403));
+    const error = await rejectionOf(relayL2('https://relay.example', tx));
+    expect(error).to.be.instanceOf(LiteRelayError);
+    expect(error).to.include({ code: 'auth_failed', message: 'not the posting key' });
+    expect(fetchSpy).toHaveBeenLastCalledWith('https://relay.example/l2', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ tx })
+    });
   });
 });

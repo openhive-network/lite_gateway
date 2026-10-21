@@ -49,6 +49,7 @@ const cfg: GatewayConfig = {
   enableEdits: true,
   rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
   rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 },
+  l2: { apps: { lite_social: ['follow', 'unfollow', 'reblog'] }, rate: { max: 2, windowMs: 600_000 } },
   logLevel: 'silent'
 };
 
@@ -58,7 +59,8 @@ const hivedUp = probe({ ok: true, head_block_age_s: 3, stale: false });
 const stubBroadcaster: Broadcaster = {
   bridgedComment: async () => 'trx',
   deleteComment: async () => 'trx',
-  tombstoneComment: async () => 'trx'
+  tombstoneComment: async () => 'trx',
+  relayL2: async () => 'trx'
 };
 
 function deps(overrides: Partial<RelayDeps> = {}): RelayDeps {
@@ -356,7 +358,8 @@ function recordingBroadcaster(deleteError?: Error): { broadcaster: Broadcaster; 
     tombstoneComment: async (_gate, c, l2) => {
       calls.tombstones.push({ c, l2 });
       return 'trx-tombstone';
-    }
+    },
+    relayL2: async () => 'trx-l2'
   };
   return { broadcaster, calls };
 }

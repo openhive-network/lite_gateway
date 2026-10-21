@@ -16,6 +16,8 @@ the gateway service and by frontends such as Denser:
   `waitForLiteQueue` then follows the ticket and calls back to re-sign the same content for the
   gate the gateway reserved (`getLiteQueueEntry` / `postLiteQueued` / `cancelLiteQueued` are the
   single calls).
+- `social` / `relayL2`: lite_social operations a lite account signs (`buildSocialOp`, signed with
+  `signL2Operations`) and their relay through a gateway's `POST /l2`.
 - `tombstone`: the canonical content a gateway blank-edits a deleted comment to when L1 refuses
   `delete_comment`.
 

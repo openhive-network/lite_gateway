@@ -19,6 +19,15 @@ export const l2TransactionSchema = z.object({
   signatures: z.array(z.string().regex(/^[0-9a-f]{130}$/)).max(4)
 });
 
+/**
+ * POST /l2: a signed L2 transaction to relay as it is. The operation count is not capped here:
+ * more than the relay's cap is `too_large` (relay/validate.ts), not a malformed request.
+ */
+export const l2RelayRequestSchema = z.object({
+  tx: l2TransactionSchema.extend({ operations: z.array(l2OperationSchema).min(1) }),
+  client_id: z.string().max(128).optional()
+});
+
 const permlinkSchema = z.string().regex(/^[a-z0-9-]{1,256}$/);
 const accountSchema = z.string().regex(/^[a-z][a-z0-9.-]{2,15}$/);
 const attesterSchema = z.string().regex(LITE_NAME_PATTERN);
@@ -64,3 +73,4 @@ export type RelayNewRequest = z.infer<typeof relayNewRequestSchema>;
 export type RelayEditRequest = z.infer<typeof relayEditRequestSchema>;
 export type RelayDeleteRequest = z.infer<typeof relayDeleteRequestSchema>;
 export type L2TransactionInput = z.infer<typeof l2TransactionSchema>;
+export type L2RelayRequest = z.infer<typeof l2RelayRequestSchema>;

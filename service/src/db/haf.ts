@@ -12,6 +12,30 @@ export async function liteNameExists(db: Queryable, name: string): Promise<boole
   return rows.length > 0;
 }
 
+/** A lite account's current authority of one role: its threshold and its direct key members. */
+export type LiteAuthority = { threshold: number; keys: { publicKey: Uint8Array; weight: number }[] };
+
+/**
+ * The lite account's current (`valid_to IS NULL`) authority for `role` as the lite_account app
+ * has indexed it, or undefined when the account or role is unknown. Account members
+ * (delegation to another DID) are not read.
+ */
+export async function liteAuthority(db: Queryable, name: string, role: string): Promise<LiteAuthority | undefined> {
+  const thresholds = await db.query<{ weight_threshold: number }>(
+    `SELECT weight_threshold FROM lite_account.lite_authority_threshold
+      WHERE name = $1 AND role = $2 AND valid_to IS NULL`,
+    [name, role]
+  );
+  const threshold = thresholds[0]?.weight_threshold;
+  if (threshold === undefined) return undefined;
+  const keys = await db.query<{ public_key: Uint8Array; weight: number }>(
+    `SELECT public_key, weight FROM lite_account.lite_authority_key
+      WHERE name = $1 AND role = $2 AND member_type = 'secp256k1' AND valid_to IS NULL`,
+    [name, role]
+  );
+  return { threshold, keys: keys.map((k) => ({ publicKey: k.public_key, weight: k.weight })) };
+}
+
 export async function l1AccountExists(db: Queryable, name: string): Promise<boolean> {
   const rows = await db.query(`SELECT 1 FROM hive.accounts_view WHERE name = $1`, [name]);
   return rows.length > 0;

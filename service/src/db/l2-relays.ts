@@ -1,0 +1,49 @@
+import type { RateLimit } from '../rate-limit';
+import type { Db, Queryable } from './client';
+
+export type L2RelaySlot = { taken: true; id: string } | { taken: false; retryAfterS: number };
+
+/**
+ * Count one relay against `did`'s window, atomically: a row is inserted (gate and trx_id NULL)
+ * only while fewer than `limit.max` relays of the DID fall inside the window. Concurrent calls
+ * for one DID serialize on a transaction-scoped advisory lock. Complete the row with
+ * completeL2Relay after the broadcast, or drop it with dropL2Relay when the relay fails.
+ */
+export async function takeL2RelaySlot(
+  db: Db,
+  did: string,
+  app: string,
+  methods: string[],
+  limit: RateLimit
+): Promise<L2RelaySlot> {
+  if (limit.max <= 0) return { taken: false, retryAfterS: Math.ceil(limit.windowMs / 1000) };
+  return db.withTransaction(async (tx) => {
+    await tx.query(`SELECT pg_advisory_xact_lock(hashtext('lite_gateway.l2_relays:' || $1))`, [did]);
+    const window = await tx.query<{ hits: number; retry_after_s: number | null }>(
+      `SELECT count(*)::int AS hits,
+              EXTRACT(EPOCH FROM (min(relayed_at) + make_interval(secs => $2) - now()))::float8 AS retry_after_s
+         FROM (SELECT relayed_at FROM lite_gateway.l2_relays
+                WHERE did = $1 AND relayed_at > now() - make_interval(secs => $2)
+                ORDER BY relayed_at DESC LIMIT $3) AS recent`,
+      [did, limit.windowMs / 1000, limit.max]
+    );
+    const row = window[0];
+    if (row && row.hits >= limit.max)
+      return { taken: false, retryAfterS: Math.max(1, Math.ceil(row.retry_after_s ?? 1)) };
+    const inserted = await tx.query<{ id: string }>(
+      `INSERT INTO lite_gateway.l2_relays (did, app, methods) VALUES ($1, $2, $3::text[]) RETURNING id::text AS id`,
+      [did, app, methods]
+    );
+    const id = inserted[0]?.id;
+    if (id === undefined) throw new Error('takeL2RelaySlot: insert returned no row');
+    return { taken: true, id };
+  });
+}
+
+export async function completeL2Relay(db: Queryable, id: string, gate: string, trxId: string): Promise<void> {
+  await db.query(`UPDATE lite_gateway.l2_relays SET gate = $2, trx_id = $3 WHERE id = $1::bigint`, [id, gate, trxId]);
+}
+
+export async function dropL2Relay(db: Queryable, id: string): Promise<void> {
+  await db.query(`DELETE FROM lite_gateway.l2_relays WHERE id = $1::bigint`, [id]);
+}
