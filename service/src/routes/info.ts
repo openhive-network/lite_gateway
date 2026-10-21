@@ -3,6 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { listGateways, nextGateway, type PostKind } from '../db/gateways';
 import { l1AccountExists, liteNameExists } from '../db/haf';
 import type { RelayDeps } from '../relay/service';
+import { L2_MAX_OPERATIONS, L2_MAX_TX_BYTES } from '../relay/validate';
 
 function kindOf(value: unknown): PostKind {
   return value === 'root' ? 'root' : 'reply';
@@ -36,6 +37,12 @@ export function registerInfoRoutes(app: FastifyInstance, deps: RelayDeps, spec: 
           depth: cfg.rootQueue.depth,
           max_wait_s: cfg.rootQueue.maxWaitS,
           sign_window_s: cfg.rootQueue.signWindowS
+        },
+        l2: {
+          apps: cfg.l2.apps,
+          rate: { max: cfg.l2.rate.max, window_s: cfg.l2.rate.windowMs / 1000 },
+          max_tx_bytes: L2_MAX_TX_BYTES,
+          max_operations: L2_MAX_OPERATIONS
         }
       },
       features: { edits: cfg.enableEdits, deletes: cfg.enableEdits, tombstone_deletes: cfg.enableEdits }

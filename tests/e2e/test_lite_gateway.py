@@ -28,6 +28,12 @@ Scenarios:
                   gateway blank-edits it to the attested tombstone (mode tombstone) ->
                   retracted_block, current_hash = tombstone digest, attestation current.
   availability  : /names/<n>/availability reports lite-taken and L1-taken names.
+  l2 relay      : alice relays a lite_social `follow` through /l2 -> ONE custom_json with id =
+                  the deployed social namespace, required_posting_auths = [gate1] and json = the
+                  signed tx as sent; the same tx again is relayed again (replay is the app's
+                  business); another key -> auth_failed, a did:hive actor -> wrong_signer, an
+                  unlisted method -> method_not_relayed (none of them broadcast); the per-DID
+                  limit (lowered to L2_RATE_MAX here) -> rate_limited.
   sync-status   : the uniform haf_api_node probe follows the lite_posts context.
 
 Env (set by run_e2e_test.sh):
@@ -63,12 +69,17 @@ LITE_POSTS_DIR = Path(os.environ["LITE_POSTS_DIR"])
 LA_SCHEMA, LP_SCHEMA = "lite_account", "lite_posts"
 LA = os.getenv("LITE_ACCOUNT_APP_ID", LA_SCHEMA)
 LP = os.getenv("LITE_POSTS_APP_ID", LP_SCHEMA)
+# the gateway's default /l2 allow-list: lite_social under the posts app's namespace
+LS = "lite_social" + LP.removeprefix(LP_SCHEMA) if LP.startswith(LP_SCHEMA) else "lite_social"
+CUSTOM_JSON_OP = 18
 GATE = "gate1"
 # hived's min_root_comment_interval for this chain. The gateway's own interval is longer: hived
 # measures from head-block time, which trails the gateway's clock by up to one block (3 s).
 HIVED_ROOT_INTERVAL_S = 20
 ROOT_INTERVAL_S = 25
 SIGN_WINDOW_S = 15
+# per-DID /l2 relays per window: small, so the limit is reached in a few relays
+L2_RATE_MAX = 4
 
 
 # --------------------------------------------------------------------------- #
@@ -235,6 +246,14 @@ def tombstone_digest(chain_id: str, parent_author: str, parent_permlink: str) ->
     return hashlib.sha256(bytes.fromhex(chain_id) + jcs.encode()).hexdigest()
 
 
+def relayed_custom_jsons(session, app_id: str) -> list[dict]:
+    """The custom_json operations with id `app_id` on chain, oldest first."""
+    return [dict(r) for r in session.execute(text(
+        "SELECT body_value->>'json' AS json, body_value->'required_posting_auths' AS auths "
+        "FROM hive.operations_view WHERE op_type_id = :t AND body_value->>'id' = :id ORDER BY id"),
+        {"t": CUSTOM_JSON_OP, "id": app_id}).mappings().all()]
+
+
 def attested_did(session, l1_author: str, permlink: str):
     return scalar(session, "SELECT lite_author_did FROM lite_posts.attested_posts WHERE l1_author=:a AND permlink=:p",
                   a=l1_author, p=permlink)
@@ -296,6 +315,7 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
         "LITE_GATEWAY_ROOT_INTERVAL_S": str(ROOT_INTERVAL_S),
         "LITE_GATEWAY_QUEUE_SIGN_WINDOW_S": str(SIGN_WINDOW_S),
         "LITE_GATEWAY_QUEUE_TICK_MS": "1000",
+        "LITE_GATEWAY_L2_RATE": f"{L2_RATE_MAX}/600",
         "LITE_GATEWAY_LOG_LEVEL": "debug",
     }
     gw = Gateway(tmp_path, env, tmp_path / "gateway.log")
@@ -467,3 +487,35 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert tombstoned["is_current"] is True, tombstoned
     assert scalar(session, "SELECT delete_mode FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
                   a=GATE, p=r2["permlink"]) == "tombstone"
+
+    # ---- /l2: alice relays lite_social ops signed with her posting key ----
+    _, info = gw.client("info")
+    assert LS in info["limits"]["l2"]["apps"] and "follow" in info["limits"]["l2"]["apps"][LS], info
+    assert info["limits"]["l2"]["rate"] == {"max": L2_RATE_MAX, "window_s": 600}, info
+    follow = ("l2", "--identity", str(alice), "--name", "alice", "--method", "follow")
+    sent = tmp_path / "follow-tx.json"
+    rc, f1 = gw.client(*follow, "--args", json.dumps({"following": "did:lite:bob"}), "--save-tx", str(sent))
+    assert rc == 0 and f1 == {"ok": True, "trx_id": f1["trx_id"], "gate": GATE, "app": LS}, f1
+    # the same signed tx again: the gateway relays it; the app's receipt refuses the duplicate
+    rc, f2 = gw.client("l2", "--tx", str(sent))
+    assert rc == 0 and f2["ok"] is True and f2["trx_id"] != f1["trx_id"], f2
+    rc, wrong_key = gw.client(*follow, "--args", json.dumps({"following": "did:lite:carol"}), "--other-key")
+    assert rc == 1 and wrong_key["code"] == "auth_failed", wrong_key
+    rc, hive_actor = gw.client(*follow, "--args", json.dumps({"following": "did:lite:bob"}),
+                               "--actor", "did:hive:initminer")
+    assert rc == 1 and hive_actor["code"] == "wrong_signer", hive_actor
+    rc, unlisted = gw.client("l2", "--identity", str(alice), "--name", "alice", "--method", "community_set_role",
+                             "--args", json.dumps({"community": "hive-1", "account": "did:lite:bob", "role": "mod"}))
+    assert rc == 1 and unlisted["code"] == "method_not_relayed", unlisted
+    for i in range(L2_RATE_MAX - 2):
+        rc, more = gw.client(*follow, "--args", json.dumps({"following": f"did:lite:friend{i}"}))
+        assert rc == 0 and more["ok"] is True, more
+    rc, limited = gw.client(*follow, "--args", json.dumps({"following": "did:lite:dave"}))
+    assert rc == 1 and limited["code"] == "rate_limited", limited
+    settle(init_node, haf_node)
+    on_chain = relayed_custom_jsons(session, LS)
+    assert len(on_chain) == L2_RATE_MAX, on_chain  # the refused relays broadcast nothing
+    assert all(op["auths"] == [GATE] for op in on_chain), on_chain
+    assert on_chain[0]["json"] == sent.read_text() and on_chain[1]["json"] == sent.read_text(), on_chain
+    assert scalar(session, "SELECT count(*) FROM lite_gateway.l2_relays WHERE did='did:lite:alice' "
+                           "AND app=:a AND methods = ARRAY['follow'] AND trx_id IS NOT NULL", a=LS) == L2_RATE_MAX

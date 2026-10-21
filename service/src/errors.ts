@@ -34,7 +34,13 @@ const HTTP_STATUS: Record<GatewayErrorCode, number> = {
   edits_disabled: 501,
   queue_not_ready: 409,
   queue_resign_required: 409,
-  queue_expired: 410
+  queue_expired: 410,
+  too_large: 413,
+  app_not_relayed: 403,
+  method_not_relayed: 403,
+  mixed_actors: 400,
+  wrong_signer: 400,
+  auth_failed: 403
 };
 
 export class GatewayError extends Error {

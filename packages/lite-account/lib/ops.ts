@@ -53,6 +53,21 @@ export function signL2Transaction(fields: L2SignedFields, chainId: string, wifs:
   return { ...fields, signatures: wifs.map((wif) => signDigest(digest, wif)) };
 }
 
+/**
+ * Build the signed fields of `operations` under `app` and sign them with one key (the usual
+ * case: a lite account's posting key). `expiration` is an l2Expiration() timestamp.
+ */
+export function signL2Operations(
+  operations: L2Operation[],
+  wif: string,
+  app: string,
+  expiration: string,
+  chainId: string,
+  nonce?: string
+): L2Transaction {
+  return signL2Transaction(l2SignedFields(app, operations, expiration, nonce), chainId, [wif]);
+}
+
 /** An L2 transaction authorized solely by the broadcaster's L1 signature (no L2 signatures). */
 export function unsignedL2Transaction(fields: L2SignedFields): L2Transaction {
   return { ...fields, signatures: [] };

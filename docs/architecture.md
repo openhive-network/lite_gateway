@@ -20,12 +20,14 @@ browser (@hiveio/lite-account)             lite_gateway service                 
 | `schema.ts`                        | zod shape checks for the three request bodies                                                                                 |
 | `relay/validate.ts`                | semantics: wraps the package's pure `validateLiteReply`; `retract_post` validation                                            |
 | `relay/service.ts`                 | the orchestration: gate binding, ban, registration policy, quota, slot claim, broadcast, bookkeeping, compensation on failure |
+| `relay/l2.ts`                      | `POST /l2`: posting-authority check, per-DID window, gate slot, one `custom_json`                                             |
 | `relay/queue.ts`                   | the root-post queue: enqueue, due-time estimate, scheduling pass and timer, dequeue, cancel                                   |
 | `db/gateways.ts`                   | pool table, atomic slot claim/release, "next account"                                                                         |
 | `db/identities.ts`                 | identity state, daily quota (atomic check-and-increment)                                                                      |
 | `db/posts.ts`                      | what we relayed, for edit/delete ownership                                                                                    |
 | `db/root-queue.ts`                 | `root_queue` rows: atomic state transitions, gate reservations                                                                |
-| `db/haf.ts`                        | reads from the HAF apps and views                                                                                             |
+| `db/l2-relays.ts`                  | `l2_relays`: relayed L2 transactions, the per-DID rate window (atomic take / complete / drop)                                 |
+| `db/haf.ts`                        | reads from the HAF apps and views (incl. a lite account's current posting authority)                                          |
 | `chain/*`                          | wax chain, bridged comment / delete transactions, `register_gate`                                                             |
 | `captcha.ts`                       | `CaptchaVerifier` interface; `none`, Cloudflare Turnstile                                                                     |
 | `routes/*`, `app.ts`, `openapi.ts` | the HTTP surface                                                                                                              |
@@ -92,12 +94,14 @@ database (the installer tolerates their absence; `/health` reports `degraded`).
 - The service never holds lite keys. It verifies that the attestation recovers to a key in
   the posting authority being registered (first post) and re-derives the content hash over
   the exact bytes it will post, so it cannot put words in a user's mouth without breaking
-  the attestation.
+  the attestation. A relayed L2 transaction (`POST /l2`) is broadcast as received, after its
+  signatures were checked against the actor's current posting authority in `lite_account`.
 - The gate accounts' **posting** keys are the only secrets; they can post and vote as the
   gate but not move funds.
 - Abuse brakes: in-process IP/client rate limit (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT` /
   `_WINDOW_S`), per-identity daily quota, bans (`identities.banned_at`, set by an operator
-  for now), CAPTCHA at registration.
+  for now), CAPTCHA at registration, and for `POST /l2` an app/method allow-list
+  (`LITE_GATEWAY_L2_APPS`) and a per-DID window counted in the database (`LITE_GATEWAY_L2_RATE`).
 
 ## Testing
 
@@ -111,4 +115,5 @@ database (the installer tolerates their absence; `/health` reports `degraded`).
   the root-post queue (hived's root interval shortened to 20 s: a queued post the client
   re-signs, a cancelled one, an expired one), name availability, `/sync-status`, `/edit`
   (new attested version), `/delete` through `delete_comment` and through the tombstone
-  fallback.
+  fallback, and `/l2` (a relayed lite_social `follow` on chain as sent; replay, wrong key,
+  `did:hive` actor, unlisted method, per-DID limit).

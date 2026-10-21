@@ -21,6 +21,18 @@ signs. The protocol is therefore:
 Nothing in the request chooses "a gateway": the request _is_ bound to one account, and that
 binding is permanent for edits and deletes.
 
+L2 operations that are not comments (lite_social: follow, mute, reblog, subscribe,
+set_profile, …) are different: the lite account signs the whole L2 transaction with its posting
+key, and the gate account only carries it. `POST /l2` relays it as ONE `custom_json` signed by
+whichever gate of the default pool is free; nothing in the transaction names the gate.
+
+- **Lite signers** (`args.actor = did:lite:<name>`): the gateway broadcasts for them (they have
+  no RC).
+- **L1 signers** (`did:hive:<name>`, e.g. an L1 account following a lite account): they sign
+  and broadcast their own `custom_json` with their own posting key. The gateway never relays a
+  `did:hive` actor (`wrong_signer`).
+- **Hive-signed methods** (`community_set_role`, `community_mute_post`) are never relayable.
+
 ## Endpoints
 
 | Method | Path                               | Purpose                                                                            |
@@ -34,6 +46,7 @@ binding is permanent for edits and deletes.
 | POST   | `/post`                            | relay a root post (`parent_author` '', `parent_permlink` = community or first tag) |
 | POST   | `/edit`                            | re-post with new content + new attestation, same account and permlink              |
 | POST   | `/delete`                          | `delete_comment` + `retract_post`; tombstone blank-edit when L1 refuses the delete |
+| POST   | `/l2`                              | relay a lite-signed L2 transaction (lite_social ops) as one `custom_json`          |
 | GET    | `/queue/{id}`                      | state of a queued root post                                                        |
 | POST   | `/queue/{id}/post`                 | post a `ready` queued root post (re-signed request, or `{}`)                       |
 | DELETE | `/queue/{id}`                      | cancel a queued root post                                                          |
@@ -53,6 +66,51 @@ New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403)
 `wrong_gateway` (409), `not_owner` (403), `not_found` (404), `name_taken` (409),
 `captcha_required` / `captcha_failed` (400), `edits_disabled` (501), `queue_not_ready` (409),
 `queue_resign_required` (409), `queue_expired` (410). `queued` (202) is not an error.
+
+`POST /l2` only: `too_large` (413), `app_not_relayed` (403), `method_not_relayed` (403),
+`mixed_actors` (400), `wrong_signer` (400), `auth_failed` (403); its per-DID `rate_limited`
+(429) carries `retry_after_s`.
+
+## Relaying L2 transactions (`POST /l2`)
+
+Body: `{ "tx": <signed L2 transaction>, "client_id"?: "…" }`, the transaction as the L2
+framework defines it (`app`, `version`, `operations[]`, `expiration`, `nonce?`,
+`signatures[]`). `@hiveio/lite-account` builds it: `buildSocialOp(method, args)`,
+`signL2Operations(ops, postingWif, app, expiration, chainId)`, then `relayL2(gateway, tx)`.
+
+Checked in this order, all before anything is broadcast or counted:
+
+1. at most 16 KiB of JSON and 10 operations (`too_large`);
+2. `tx.app` is in the allow-list (`app_not_relayed`) and every method is listed for it
+   (`method_not_relayed`). `GET /info` → `limits.l2.apps`. Default
+   (`LITE_GATEWAY_L2_APPS` unset): `lite_social` with its lite-signed methods, under the
+   deployment's namespace (posts app `lite_posts_test` → `lite_social_test`);
+3. every operation's `args.actor` is the same `did:lite:<name>` (`wrong_signer` for a
+   `did:hive` actor, `mixed_actors`, `invalid_request` for anything else); `expiration` within
+   `max_expiration_minutes` (`invalid_request`);
+4. the signatures, recovered over the L2 digest of the transaction as received, satisfy the
+   actor's **current posting authority** as the `lite_account` app has indexed it: direct key
+   members with weight ≥ threshold (`auth_failed`). An authority met only through account
+   members, or an account registered moments ago and not indexed yet, is refused;
+5. a ban (`banned`), the client brake (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT`, shared with the
+   other relay routes) and the per-DID limit `LITE_GATEWAY_L2_RATE` (default 30 per 600 s,
+   `limits.l2.rate`; `rate_limited` + `retry_after_s`). No CAPTCHA: the account passed it at
+   registration.
+
+Then a gate is taken as for a reply (the default pool's next account, its reply slot: hived's
+per-author `custom_json` budget is shared with replies and their attestations) and ONE
+`custom_json` is broadcast: `id = tx.app`, `required_posting_auths = [gate]`,
+`json = JSON.stringify(tx)` where `tx` is the parsed body's own object. **Pass-through rule:**
+the gateway does not rebuild the transaction: fields it does not know and key order are kept,
+and for JSON sent without insignificant whitespace the `json` is the request's `tx` text byte
+for byte. Re-serialisation is harmless in any case: the signatures cover the JCS
+(RFC 8785) canonical form of the signed fields, which the L2 framework recomputes from the
+parsed `json`, and the gateway verifies the signatures over exactly the object it broadcasts.
+
+Answer: **202** `{ ok: true, trx_id, gate, app }`. Each relay is recorded in
+`lite_gateway.l2_relays (did, app, methods, gate, trx_id, relayed_at)`, the audit log and the
+per-DID window. Replays are not the gateway's business: the same signed transaction relayed
+twice is broadcast twice, and the app's receipt (`l2_seen_digests`) refuses the duplicate.
 
 ## Root-post queue
 

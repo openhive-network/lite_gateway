@@ -54,12 +54,25 @@ export type LiteReplyErrorCode =
   | 'relay_unavailable'
   | 'queue_not_ready'
   | 'queue_resign_required'
-  | 'queue_expired';
+  | 'queue_expired'
+  | 'too_large'
+  | 'app_not_relayed'
+  | 'method_not_relayed'
+  | 'mixed_actors'
+  | 'wrong_signer'
+  | 'auth_failed';
 
 type LiteRelayFailure = { ok: false; code: LiteReplyErrorCode; message: string };
 export type LiteRelayOk = { ok: true; trx_id: string; l1_author: string; permlink: string };
 
 export type LiteReplyResponse = LiteRelayOk | LiteRelayFailure;
+
+/**
+ * Relay of a signed L2 transaction (POST /l2): the gateway broadcasts it unchanged as the
+ * custom_json `json` under `tx.app`, signed on L1 by one of its gate accounts (`gate`).
+ */
+export type LiteL2RelayRequest = { tx: L2Transaction; client_id?: string };
+export type LiteL2Relayed = { ok: true; trx_id: string; gate: string; app: string };
 
 /** `l1_delete`: the gate's delete_comment landed; `tombstone`: L1 refused it and the gate blank-edited instead. */
 export type LiteDeleteMode = 'l1_delete' | 'tombstone';
@@ -191,4 +204,15 @@ export function postLiteDelete(
   request: LiteDeleteRequest
 ): Promise<Extract<LiteDeleteResponse, { ok: true }>> {
   return postToRelay(endpoint, request);
+}
+
+/**
+ * POST a lite-signed L2 transaction (e.g. lite_social ops from buildSocialOp, signed with
+ * signL2Operations) to the gateway's `/l2`. Resolves with the L1 transaction id and the gate
+ * that carried it, or throws LiteRelayError (`app_not_relayed`, `method_not_relayed`,
+ * `auth_failed`, `rate_limited`, ...). A gateway relays only did:lite actors.
+ */
+export function relayL2(gateway: string, tx: L2Transaction, clientId?: string): Promise<LiteL2Relayed> {
+  const request: LiteL2RelayRequest = clientId === undefined ? { tx } : { tx, client_id: clientId };
+  return relayOrThrow(`${gateway.replace(/\/+$/, '')}/l2`, postInit(request));
 }
