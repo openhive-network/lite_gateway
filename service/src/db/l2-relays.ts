@@ -19,11 +19,15 @@ export async function takeL2RelaySlot(
   if (limit.max <= 0) return { taken: false, retryAfterS: Math.ceil(limit.windowMs / 1000) };
   return db.withTransaction(async (tx) => {
     await tx.query(`SELECT pg_advisory_xact_lock(hashtext('lite_gateway.l2_relays:' || $1))`, [did]);
+    // clock_timestamp(), not now(): now() is frozen at transaction start, which predates rows
+    // committed by the transactions this one waited on for the lock.
     const window = await tx.query<{ hits: number; retry_after_s: number | null }>(
-      `SELECT count(*)::int AS hits,
-              EXTRACT(EPOCH FROM (min(relayed_at) + make_interval(secs => $2) - now()))::float8 AS retry_after_s
+      `WITH clock AS (SELECT clock_timestamp() AS at)
+       SELECT count(*)::int AS hits,
+              EXTRACT(EPOCH FROM (min(relayed_at) + make_interval(secs => $2) - (SELECT at FROM clock)))::float8
+                AS retry_after_s
          FROM (SELECT relayed_at FROM lite_gateway.l2_relays
-                WHERE did = $1 AND relayed_at > now() - make_interval(secs => $2)
+                WHERE did = $1 AND relayed_at > (SELECT at FROM clock) - make_interval(secs => $2)
                 ORDER BY relayed_at DESC LIMIT $3) AS recent`,
       [did, limit.windowMs / 1000, limit.max]
     );
@@ -31,7 +35,8 @@ export async function takeL2RelaySlot(
     if (row && row.hits >= limit.max)
       return { taken: false, retryAfterS: Math.max(1, Math.ceil(row.retry_after_s ?? 1)) };
     const inserted = await tx.query<{ id: string }>(
-      `INSERT INTO lite_gateway.l2_relays (did, app, methods) VALUES ($1, $2, $3::text[]) RETURNING id::text AS id`,
+      `INSERT INTO lite_gateway.l2_relays (did, app, methods, relayed_at)
+       VALUES ($1, $2, $3::text[], clock_timestamp()) RETURNING id::text AS id`,
       [did, app, methods]
     );
     const id = inserted[0]?.id;
