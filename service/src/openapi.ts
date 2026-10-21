@@ -114,11 +114,20 @@ const relayError = {
         'edits_disabled',
         'queue_not_ready',
         'queue_resign_required',
-        'queue_expired'
+        'queue_expired',
+        'too_large',
+        'app_not_relayed',
+        'method_not_relayed',
+        'mixed_actors',
+        'wrong_signer',
+        'auth_failed'
       ]
     },
     message: { type: 'string' },
-    retry_after_s: { type: 'integer', description: "present with pool_busy: seconds until the account's slot frees" }
+    retry_after_s: {
+      type: 'integer',
+      description: "present with pool_busy (seconds until the account's slot frees) and a per-DID rate_limited of /l2"
+    }
   }
 };
 
@@ -137,6 +146,17 @@ const relayQueued = {
     },
     due_at: { type: 'string', format: 'date-time', description: 'estimate of when a gate is reserved for it' },
     retry_after_s: { type: 'integer', description: 'seconds until due_at' }
+  }
+};
+
+const l2Relayed = {
+  type: 'object',
+  required: ['ok', 'trx_id', 'gate', 'app'],
+  properties: {
+    ok: { type: 'boolean', enum: [true] },
+    trx_id: { type: 'string', description: 'the L1 transaction carrying the custom_json' },
+    gate: { type: 'string', description: 'the gate account that signed it (required_posting_auths)' },
+    app: { type: 'string', description: 'the custom_json id (= tx.app)' }
   }
 };
 
@@ -385,6 +405,27 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           }
         }
       },
+      '/l2': {
+        post: {
+          tags: ['relay'],
+          summary: 'Relay a lite-signed L2 transaction (e.g. lite_social ops)',
+          description:
+            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy that lite account's current posting authority in lite_account (auth_failed), all checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID (limits.l2.rate; rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate.",
+          requestBody: jsonBody('L2RelayRequest'),
+          responses: {
+            '202': { description: 'broadcast', content: { 'application/json': { schema: ref('L2Relayed') } } },
+            ...errorResponses,
+            '403': {
+              description: 'app_not_relayed, method_not_relayed, auth_failed or banned identity',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            },
+            '413': {
+              description: 'too_large: more than 16 KiB or 10 operations',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
+        }
+      },
       '/api/lite-reply': {
         get: {
           tags: ['info'],
@@ -474,6 +515,23 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
             client_id: { type: 'string', maxLength: 128 }
           }
         },
+        L2RelayRequest: {
+          type: 'object',
+          required: ['tx'],
+          properties: {
+            tx: {
+              ...l2Transaction,
+              description:
+                'the signed L2 transaction, relayed as received; every operation has args.actor = did:lite:<name>',
+              properties: {
+                ...l2Transaction.properties,
+                operations: { ...l2Transaction.properties.operations, maxItems: 10 }
+              }
+            },
+            client_id: { type: 'string', maxLength: 128, description: 'opaque per-browser id, rate limiting only' }
+          }
+        },
+        L2Relayed: l2Relayed,
         RelayOk: relayOk,
         RelayQueued: relayQueued,
         QueueEntry: queueEntry,
@@ -503,6 +561,24 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
                     depth: { type: 'integer' },
                     max_wait_s: { type: 'integer' },
                     sign_window_s: { type: 'integer' }
+                  }
+                },
+                l2: {
+                  type: 'object',
+                  description: 'what POST /l2 relays',
+                  properties: {
+                    apps: {
+                      type: 'object',
+                      description: 'relayable methods per app id (custom_json id)',
+                      additionalProperties: { type: 'array', items: { type: 'string' } }
+                    },
+                    rate: {
+                      type: 'object',
+                      description: 'relays per actor DID within window_s',
+                      properties: { max: { type: 'integer' }, window_s: { type: 'integer' } }
+                    },
+                    max_tx_bytes: { type: 'integer' },
+                    max_operations: { type: 'integer' }
                   }
                 }
               }

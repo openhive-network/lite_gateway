@@ -16,6 +16,9 @@
  *                                      --parent-permlink Y [--parent-author X] --body TEXT [--title T] [--tags a,b]
  *   node dist/client.mjs delete        --gateway URL --identity FILE --name NAME --l1-author A --permlink P
  *                                      --parent-permlink Y [--parent-author X]
+ *   node dist/client.mjs l2            --gateway URL --identity FILE --name NAME --method M --args JSON
+ *                                      [--app APP] [--actor DID] [--other-key] [--save-tx FILE]
+ *   node dist/client.mjs l2            --gateway URL --tx FILE
  *
  * A root post whose gate slot is taken is queued by the gateway: `post` then prints the ticket
  * ({ code: 'queued', queue_id, due_at, state, position }) as one JSON line on stderr and waits
@@ -27,6 +30,11 @@
  * edit/delete name the post's parent as it was posted: --parent-author is omitted for a root
  * post, whose --parent-permlink is its category. delete also signs the tombstone attestation,
  * and its output's `mode` says whether L1 deleted the comment or the gateway tombstoned it.
+ *
+ * `l2` signs ONE operation `M` with `args.actor` = did:lite:NAME (or --actor) plus the --args
+ * JSON with the identity's posting key (--other-key: a fresh key instead) under the gateway's
+ * first relayed app (GET /info limits.l2.apps, or --app) and relays it through POST /l2;
+ * --save-tx writes the signed transaction to FILE, and `--tx FILE` relays such a file again.
  *
  * `health` prints GET /health (also its 503 body) and exits 1 unless `status` is `ok`.
  *
@@ -41,10 +49,14 @@ import {
   cancelLiteQueued,
   createLiteIdentity,
   getLiteQueueEntry,
+  generateKeyPair,
+  l2Expiration,
   LiteRelayError,
   postLiteRootPost,
+  signL2Operations,
   waitForLiteQueue,
   type CommentContent,
+  type JcsValue,
   type LiteIdentity
 } from '@hiveio/lite-account';
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -53,7 +65,7 @@ import { z } from 'zod';
 type Args = { command: string; opts: Map<string, string> };
 
 /** Options that take no value; present means 'true'. */
-const FLAGS = new Set(['no-wait']);
+const FLAGS = new Set(['no-wait', 'other-key']);
 
 function parseArgs(argv: readonly string[]): Args {
   const [command = 'help', ...rest] = argv;
@@ -120,6 +132,15 @@ const relayOkSchema = z.object({
   permlink: z.string()
 });
 const relayDeletedSchema = relayOkSchema.extend({ mode: z.enum(['l1_delete', 'tombstone']) });
+const l2RelayedSchema = z.object({ ok: z.literal(true), trx_id: z.string(), gate: z.string(), app: z.string() });
+const l2InfoSchema = z.object({
+  chain_id: z.string(),
+  limits: z.object({ l2: z.object({ apps: z.record(z.array(z.string())) }) })
+});
+const jcsValueSchema: z.ZodType<JcsValue> = z.lazy(() =>
+  z.union([z.string(), z.number(), z.boolean(), z.null(), z.array(jcsValueSchema), z.record(jcsValueSchema)])
+);
+const jcsObjectSchema = z.record(jcsValueSchema);
 const relayErrorSchema = z.object({ ok: z.literal(false), code: z.string(), message: z.string() });
 
 const healthSchema = z.object({ status: z.string() }).passthrough();
@@ -298,11 +319,34 @@ async function remove(gateway: string, opts: Map<string, string>) {
   return postJson(`${gateway}/delete`, built.request, relayDeletedSchema);
 }
 
+/** Sign one operation as the identity (or with a fresh key: --other-key) and relay it, or relay a saved tx (--tx). */
+async function l2(gateway: string, opts: Map<string, string>) {
+  const saved = opts.get('tx');
+  if (saved !== undefined) {
+    const tx: unknown = JSON.parse(readFileSync(saved, 'utf8'));
+    return postJson(`${gateway}/l2`, { tx }, l2RelayedSchema);
+  }
+  const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
+  const info = l2InfoSchema.parse(await getJson(`${gateway}/info`));
+  const app = opts.get('app') ?? Object.keys(info.limits.l2.apps)[0];
+  if (app === undefined) throw new Error('the gateway relays no L2 app');
+  const args = jcsObjectSchema.parse(JSON.parse(opts.get('args') ?? '{}'));
+  const op = {
+    method: need(opts, 'method'),
+    args: { ...args, actor: opts.get('actor') ?? `did:lite:${identity.name}` }
+  };
+  const wif = opts.has('other-key') ? generateKeyPair().wif : identity.postingWif;
+  const tx = signL2Operations([op], wif, app, l2Expiration(10), info.chain_id);
+  const saveTo = opts.get('save-tx');
+  if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(tx));
+  return postJson(`${gateway}/l2`, { tx, client_id: `cli:${identity.postingPublicKey}` }, l2RelayedSchema);
+}
+
 async function main(argv: readonly string[]): Promise<number> {
   const { command, opts } = parseArgs(argv);
   if (command === 'help') {
     console.log(
-      'commands: info | availability --name N | health | reply | post | edit | delete | queue-status | queue-cancel ...  (see source header)'
+      'commands: info | availability --name N | health | reply | post | edit | delete | l2 | queue-status | queue-cancel ...  (see source header)'
     );
     return 0;
   }
@@ -338,8 +382,14 @@ async function main(argv: readonly string[]): Promise<number> {
       break;
     }
     case 'edit':
-    case 'delete': {
-      const result = command === 'edit' ? await edit(gateway, opts) : await remove(gateway, opts);
+    case 'delete':
+    case 'l2': {
+      const result =
+        command === 'edit'
+          ? await edit(gateway, opts)
+          : command === 'delete'
+            ? await remove(gateway, opts)
+            : await l2(gateway, opts);
       output = result;
       if (!result.ok) exitCode = 1;
       break;

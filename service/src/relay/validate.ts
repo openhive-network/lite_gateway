@@ -1,6 +1,9 @@
 import {
   type CommentContent,
+  isValidLiteName,
+  JcsError,
   l2Digest,
+  LITE_DID_PREFIX,
   LiteRelayValidationError,
   recoverPublicKey,
   validateLiteReply,
@@ -9,7 +12,13 @@ import {
 } from '@hiveio/lite-account';
 import type { GatewayConfig } from '../config';
 import { fail, GatewayError } from '../errors';
-import type { L2TransactionInput, RelayDeleteRequest, RelayEditRequest, RelayNewRequest } from '../schema';
+import type {
+  L2RelayRequest,
+  L2TransactionInput,
+  RelayDeleteRequest,
+  RelayEditRequest,
+  RelayNewRequest
+} from '../schema';
 
 type Cfg = Pick<GatewayConfig, 'chainId' | 'apps' | 'maxExpirationMinutes' | 'maxBodyBytes'>;
 
@@ -110,4 +119,71 @@ export function validateTombstoneAttest(
     fail('invalid_request', 'tombstone_attest_tx: attest_post.permlink must equal permlink');
   if (validated.signer !== retractSigner)
     fail('invalid_request', 'tombstone_attest_tx must be signed by the key that signed retract_tx');
+}
+
+/** Caps on a relayed L2 transaction (POST /l2): its JSON text and its operation count. */
+export const L2_MAX_TX_BYTES = 16 * 1024;
+export const L2_MAX_OPERATIONS = 10;
+
+/** A relayable L2 transaction: its one lite actor, its methods and the keys that signed it. */
+export type ValidatedL2 = { did: string; name: string; methods: string[]; signers: string[] };
+
+function l2Actor(tx: L2RelayRequest['tx']): { did: string; name: string } {
+  const actors = tx.operations.map((op) => op.args.actor);
+  if (actors.some((a) => typeof a === 'string' && a.startsWith('did:hive:'))) {
+    fail('wrong_signer', 'a did:hive actor signs and broadcasts its own custom_json; the gateway relays did:lite only');
+  }
+  const [first] = actors;
+  if (
+    typeof first !== 'string' ||
+    !first.startsWith(LITE_DID_PREFIX) ||
+    !isValidLiteName(first.slice(LITE_DID_PREFIX.length))
+  ) {
+    fail('invalid_request', 'every operation needs args.actor = did:lite:<name>');
+  }
+  if (actors.some((a) => a !== first)) fail('mixed_actors', 'every operation must have the same actor');
+  return { did: first, name: first.slice(LITE_DID_PREFIX.length) };
+}
+
+function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: string): string[] {
+  if (signatures.length === 0) fail('auth_failed', 'the transaction carries no signature');
+  const { signatures: _signatures, ...signedFields } = raw;
+  let digest: string;
+  try {
+    digest = l2Digest(signedFields, chainId);
+  } catch (error) {
+    if (error instanceof JcsError) fail('invalid_request', error.message);
+    throw error;
+  }
+  try {
+    return [...new Set(signatures.map((sig) => recoverPublicKey(digest, sig)))];
+  } catch (error) {
+    return fail('auth_failed', error instanceof Error ? error.message : 'unrecoverable signature');
+  }
+}
+
+/**
+ * The checks of POST /l2 that need no database: caps, the app/method allow-list, one did:lite
+ * actor, expiration, and the signer keys recovered over the digest of `raw` -- the transaction
+ * exactly as received and as it will be broadcast (`tx` is its schema-checked view). Whether
+ * those keys satisfy the actor's posting authority is checked against lite_account afterwards.
+ */
+export function validateL2Relay(
+  tx: L2RelayRequest['tx'],
+  raw: Record<string, unknown>,
+  cfg: Pick<GatewayConfig, 'chainId' | 'maxExpirationMinutes' | 'l2'>,
+  nowMs = Date.now()
+): ValidatedL2 {
+  if (new TextEncoder().encode(JSON.stringify(raw)).length > L2_MAX_TX_BYTES)
+    fail('too_large', `the transaction exceeds ${L2_MAX_TX_BYTES} bytes`);
+  if (tx.operations.length > L2_MAX_OPERATIONS)
+    fail('too_large', `the transaction carries more than ${L2_MAX_OPERATIONS} operations`);
+  const allowed = Object.hasOwn(cfg.l2.apps, tx.app) ? cfg.l2.apps[tx.app] : undefined;
+  if (!allowed) fail('app_not_relayed', `this gateway does not relay ${tx.app} transactions`);
+  const methods = tx.operations.map((op) => op.method);
+  const refused = methods.find((m) => !allowed.includes(m));
+  if (refused !== undefined) fail('method_not_relayed', `this gateway does not relay ${tx.app}.${refused}`);
+  const actor = l2Actor(tx);
+  checkExpiration(tx.expiration, cfg.maxExpirationMinutes, nowMs);
+  return { ...actor, methods, signers: l2Signers(raw, tx.signatures, cfg.chainId) };
 }

@@ -45,7 +45,7 @@ function gateFor(deps: RelayDeps, account: string | undefined): GateKey {
  * reply per author per 3 s) but never for a root slot (5 minutes: answer pool_busy with
  * retry_after; with the root-post queue on, relayRootPost queues the post instead).
  */
-async function claimWithWait(deps: RelayDeps, account: string, kind: PostKind): Promise<Date | null> {
+export async function claimWithWait(deps: RelayDeps, account: string, kind: PostKind): Promise<Date | null> {
   const interval = kind === 'root' ? deps.cfg.rootIntervalS : deps.cfg.replyIntervalS;
   const deadline = Date.now() + (kind === 'reply' ? deps.cfg.claimWaitMs : 0);
   for (;;) {
@@ -62,7 +62,7 @@ function broadcastError(error: unknown): GatewayError {
   return new GatewayError(code, shortErrorMessage(message));
 }
 
-async function requireNotBanned(deps: RelayDeps, did: string): Promise<IdentityState> {
+export async function requireNotBanned(deps: RelayDeps, did: string): Promise<IdentityState> {
   const identity = await touchIdentity(deps.db, did);
   if (identity.banned) fail('banned', identity.bannedReason ?? 'this identity is banned on this gateway');
   return identity;

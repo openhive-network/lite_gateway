@@ -1,5 +1,12 @@
 import { readFileSync } from 'node:fs';
-import { DEFAULT_LITE_APP_IDS, MAINNET_CHAIN_ID, type LiteAppIds } from '@hiveio/lite-account';
+import {
+  DEFAULT_LITE_APP_IDS,
+  LITE_POSTS_APP,
+  LITE_SOCIAL_APP,
+  LITE_SOCIAL_METHODS,
+  MAINNET_CHAIN_ID,
+  type LiteAppIds
+} from '@hiveio/lite-account';
 import { z } from 'zod';
 import { DEFAULT_LIMITS, type RateLimit } from './rate-limit';
 
@@ -63,8 +70,20 @@ const envSchema = z.object({
   LITE_GATEWAY_QUEUE_SIGN_WINDOW_S: count(120),
   LITE_GATEWAY_QUEUE_TICK_MS: z.coerce.number().int().positive().default(5000),
   LITE_GATEWAY_QUEUE_RETENTION_H: count(24),
+  /**
+   * POST /l2: the L2 apps and methods this gateway relays, as JSON { "<app id>": ["<method>", ...] }
+   * (default: lite_social's lite-signed methods under the deployed namespace), and the per-DID
+   * limit "<max>/<window_s>" on relays.
+   */
+  LITE_GATEWAY_L2_APPS: z.string().optional(),
+  LITE_GATEWAY_L2_RATE: z
+    .string()
+    .regex(/^\d+\/[1-9]\d*$/, 'expected <max>/<window_s>')
+    .default('30/600'),
   LITE_GATEWAY_LOG_LEVEL: z.string().default('info')
 });
+
+const l2AppsSchema = z.record(z.string().regex(APP_ID), z.array(z.string().min(1).max(64)));
 
 const keysFileSchema = z.object({
   accounts: z
@@ -100,7 +119,15 @@ export type GatewayConfig = {
   enableEdits: boolean;
   rateLimit: { ip: RateLimit; client: RateLimit };
   rootQueue: RootQueueConfig;
+  l2: L2RelayConfig;
   logLevel: string;
+};
+
+export type L2RelayConfig = {
+  /** Relayable methods per L2 app id (= the custom_json id the gateway broadcasts under). */
+  apps: Record<string, string[]>;
+  /** Successful relays per actor DID within the window. */
+  rate: RateLimit;
 };
 
 export type RootQueueConfig = {
@@ -134,6 +161,37 @@ function loadGates(env: Env, readFile: (path: string) => string): GateKey[] {
     names.add(g.account);
   }
   return gates;
+}
+
+/**
+ * The default relay allow-list: lite_social's lite-signed methods under the deployment's
+ * namespace, which the posts app id carries (lite_posts_test -> lite_social_test).
+ */
+function defaultL2Apps(postsApp: string): Record<string, string[]> {
+  const suffix = postsApp.startsWith(LITE_POSTS_APP) ? postsApp.slice(LITE_POSTS_APP.length) : '';
+  return { [`${LITE_SOCIAL_APP}${suffix}`]: [...LITE_SOCIAL_METHODS] };
+}
+
+function loadL2(e: Env): L2RelayConfig {
+  let apps: Record<string, string[]>;
+  if (e.LITE_GATEWAY_L2_APPS === undefined) {
+    apps = defaultL2Apps(e.LITE_GATEWAY_POSTS_APP);
+  } else {
+    let json: unknown;
+    try {
+      json = JSON.parse(e.LITE_GATEWAY_L2_APPS);
+    } catch {
+      throw new Error('lite-gateway: LITE_GATEWAY_L2_APPS is not JSON');
+    }
+    const parsed = l2AppsSchema.safeParse(json);
+    if (!parsed.success) throw new Error('lite-gateway: LITE_GATEWAY_L2_APPS must map app ids to method lists');
+    apps = parsed.data;
+  }
+  for (const app of Object.keys(apps)) {
+    if (!APP_ID.test(app)) throw new Error(`lite-gateway: L2 app id ${app} is not a valid custom_json id`);
+  }
+  const [max = '0', windowS = '0'] = e.LITE_GATEWAY_L2_RATE.split('/');
+  return { apps, rate: { max: Number(max), windowMs: Number(windowS) * 1000 } };
 }
 
 export function loadConfig(
@@ -182,6 +240,7 @@ export function loadConfig(
       tickMs: e.LITE_GATEWAY_QUEUE_TICK_MS,
       retentionH: e.LITE_GATEWAY_QUEUE_RETENTION_H
     },
+    l2: loadL2(e),
     logLevel: e.LITE_GATEWAY_LOG_LEVEL
   };
 }

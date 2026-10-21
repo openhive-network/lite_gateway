@@ -6,6 +6,7 @@ import type { GatewayConfig } from '../src/config';
 import { createDb, type Db } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
 import { consumeQuota, refundQuota, touchIdentity } from '../src/db/identities';
+import { completeL2Relay, dropL2Relay, takeL2RelaySlot } from '../src/db/l2-relays';
 import { findPost, markDeleted, markEdited, recordPost } from '../src/db/posts';
 import { pruneEntries } from '../src/db/root-queue';
 import { GatewayError } from '../src/errors';
@@ -33,10 +34,12 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     await db.query(`DELETE FROM lite_gateway.identities WHERE did LIKE 'did:lite:itest-%'`);
     await db.query(`DELETE FROM lite_gateway.quota_ledger WHERE did LIKE 'did:lite:itest-%'`);
     await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author LIKE 'itest-%'`);
+    await db.query(`DELETE FROM lite_gateway.l2_relays WHERE did LIKE 'did:lite:itest-%'`);
     await syncGateways(db, gates);
     log.info('prepared');
   });
   afterAll(async () => {
+    await db.query(`DELETE FROM lite_gateway.l2_relays WHERE did LIKE 'did:lite:itest-%'`);
     await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author LIKE 'itest-%'`);
     await db.query(`DELETE FROM lite_gateway.gateways WHERE account LIKE 'itest-%'`);
     await db.query(`DELETE FROM lite_gateway.quota_ledger WHERE did LIKE 'did:lite:itest-%'`);
@@ -103,6 +106,29 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     ).rejects.toThrow(/posts_delete_mode_check/);
   });
 
+  it('counts L2 relays per DID within the window, atomically, and frees a dropped one', async () => {
+    const limit = { max: 3, windowMs: 600_000 };
+    const take = () => takeL2RelaySlot(db, 'did:lite:itest-l2', 'lite_social', ['follow'], limit);
+    const concurrent = await Promise.all([take(), take(), take(), take(), take()]);
+    const taken = concurrent.flatMap((slot) => (slot.taken ? [slot.id] : []));
+    expect(taken).to.have.length(3);
+    const refused = concurrent.find((slot) => !slot.taken);
+    if (refused && !refused.taken) expect(refused.retryAfterS).to.be.within(599, 600);
+    const [first, second] = taken;
+    await completeL2Relay(db, first ?? '', 'itest-gate-a', 'itest-trx-l2');
+    const rows = await db.query<{ gate: string | null; trx_id: string | null; methods: string[] }>(
+      `SELECT gate, trx_id, methods FROM lite_gateway.l2_relays WHERE id = $1::bigint`,
+      [first]
+    );
+    expect(rows).to.deep.equal([{ gate: 'itest-gate-a', trx_id: 'itest-trx-l2', methods: ['follow'] }]);
+    await dropL2Relay(db, second ?? '');
+    expect((await take()).taken).to.equal(true);
+    expect((await take()).taken).to.equal(false);
+    expect((await takeL2RelaySlot(db, 'did:lite:itest-l2-other', 'lite_social', ['follow'], limit)).taken).to.equal(
+      true
+    );
+  });
+
   it('disables accounts whose keys are gone from the configuration', async () => {
     await syncGateways(db, gates.slice(0, 1));
     const rows = await db.query<{ account: string; enabled: boolean }>(
@@ -139,6 +165,7 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     enableEdits: true,
     rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
     rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 },
+    l2: { apps: { lite_social: ['follow'] }, rate: { max: 30, windowMs: 600_000 } },
     logLevel: 'silent'
   };
   let trx = 0;
@@ -151,7 +178,8 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     broadcaster: {
       bridgedComment: async () => `itest-trx-${(trx += 1)}`,
       deleteComment: async () => 'unused',
-      tombstoneComment: async () => 'unused'
+      tombstoneComment: async () => 'unused',
+      relayL2: async () => 'unused'
     }
   });
   const users = {
@@ -327,6 +355,7 @@ describe.skipIf(!url)('pool readiness (integration)', () => {
     enableEdits: true,
     rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
     rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24, ...rootQueue },
+    l2: { apps: { lite_social: ['follow'] }, rate: { max: 30, windowMs: 600_000 } },
     logLevel: 'silent'
   });
   const seed = async (sql: string, params: unknown[] = []) => {

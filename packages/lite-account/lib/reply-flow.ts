@@ -8,7 +8,7 @@ import {
   type LiteAppIds,
   registerAccountOp,
   retractPostOp,
-  signL2Transaction,
+  signL2Operations,
   singleKeyAuthority,
   unsignedL2Transaction
 } from './ops.js';
@@ -77,14 +77,12 @@ export function buildLiteReplyRequest(p: BuildLiteReplyParams): BuiltLiteReply {
   const permlink = mintPermlink(p.comment, hash);
   const expiration = l2Expiration(p.expirationMinutes ?? 10, p.nowMs);
   const apps = p.apps ?? DEFAULT_LITE_APP_IDS;
-  const attest = signL2Transaction(
-    l2SignedFields(
-      apps.posts,
-      [attestPostOp({ author: p.identity.name, l1Author: p.gateAccount, permlink, contentHash: hash })],
-      expiration
-    ),
-    p.chainId,
-    [p.identity.postingWif]
+  const attest = signL2Operations(
+    [attestPostOp({ author: p.identity.name, l1Author: p.gateAccount, permlink, contentHash: hash })],
+    p.identity.postingWif,
+    apps.posts,
+    expiration,
+    p.chainId
   );
   const request: LiteReplyRequest = { attester: p.identity.name, comment: p.comment, attest_tx: attest };
   if (p.clientId) request.client_id = p.clientId;
@@ -121,14 +119,12 @@ type ExistingPostParams = {
 
 function signAttest(p: ExistingPostParams, content: CommentContent, expiration: string) {
   const hash = contentHash(content, p.chainId);
-  const tx = signL2Transaction(
-    l2SignedFields(
-      (p.apps ?? DEFAULT_LITE_APP_IDS).posts,
-      [attestPostOp({ author: p.identity.name, l1Author: p.l1Author, permlink: p.permlink, contentHash: hash })],
-      expiration
-    ),
-    p.chainId,
-    [p.identity.postingWif]
+  const tx = signL2Operations(
+    [attestPostOp({ author: p.identity.name, l1Author: p.l1Author, permlink: p.permlink, contentHash: hash })],
+    p.identity.postingWif,
+    (p.apps ?? DEFAULT_LITE_APP_IDS).posts,
+    expiration,
+    p.chainId
   );
   return { tx, hash };
 }
@@ -168,14 +164,12 @@ export type BuiltLiteDelete = { request: LiteDeleteRequest };
  */
 export function buildLiteDeleteRequest(p: BuildLiteDeleteParams): BuiltLiteDelete {
   const expiration = l2Expiration(p.expirationMinutes ?? 10, p.nowMs);
-  const retract = signL2Transaction(
-    l2SignedFields(
-      (p.apps ?? DEFAULT_LITE_APP_IDS).posts,
-      [retractPostOp({ author: p.identity.name, l1Author: p.l1Author, permlink: p.permlink })],
-      expiration
-    ),
-    p.chainId,
-    [p.identity.postingWif]
+  const retract = signL2Operations(
+    [retractPostOp({ author: p.identity.name, l1Author: p.l1Author, permlink: p.permlink })],
+    p.identity.postingWif,
+    (p.apps ?? DEFAULT_LITE_APP_IDS).posts,
+    expiration,
+    p.chainId
   );
   const { tx } = signAttest(p, tombstoneContent(p.parentAuthor, p.parentPermlink), expiration);
   const request: LiteDeleteRequest = {

@@ -29,6 +29,11 @@ export type Broadcaster = {
    * content), but the marker in json_metadata also says `deleted: true`.
    */
   tombstoneComment(gate: GateKey, c: BridgedComment, l2: L2Envelope[]): Promise<string>;
+  /**
+   * ONE custom_json `app` under the gate's posting authority whose `json` is exactly `json`:
+   * a lite-signed L2 transaction relayed as received (POST /l2).
+   */
+  relayL2(gate: GateKey, app: string, json: string): Promise<string>;
 };
 
 /** hived's delete_comment refusals (hive_evaluator_social.cpp): the comment stays, so a delete becomes a tombstone. */
@@ -82,6 +87,13 @@ export function createBroadcaster(chain: Chain, apps: LiteAppIds): Broadcaster {
       for (const t of l2) pushL2(tx, t, gate.account);
       return broadcastSigned(chain, tx, gate.postingWif);
     },
-    tombstoneComment: (gate, c, l2) => comment(gate, c, tombstoneCommentMetadata(apps, c.attester), l2)
+    tombstoneComment: (gate, c, l2) => comment(gate, c, tombstoneCommentMetadata(apps, c.attester), l2),
+    async relayL2(gate, app, json) {
+      const tx = await chain.createTransaction();
+      tx.pushOperation({
+        custom_json_operation: { id: app, json, required_auths: [], required_posting_auths: [gate.account] }
+      });
+      return broadcastSigned(chain, tx, gate.postingWif);
+    }
   };
 }
