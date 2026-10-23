@@ -1,0 +1,54 @@
+{
+  "ok": true,
+  "name": "brave-otter-4823",
+  "head_block_time": "2026-10-23T12:00:00",
+  "roles": {
+    "owner": {
+      "weight_threshold": 1,
+      "members": [
+        {
+          "type": "secp256k1",
+          "value": "STM6LLegbAgLAy28EHrffBVuANFWcFgmqRMW13wBmTExqFE9SCkg4",
+          "weight": 1,
+          "expires": null,
+          "meta": null,
+          "effective_until": null,
+          "active": true
+        }
+      ]
+    },
+    "posting": {
+      "weight_threshold": 1,
+      "members": [
+        {
+          "type": "secp256k1",
+          "value": "STM7j1orEPpWp4bU2SuH46eYXuXkFKEMeJkuXkZVJSaru2zFDGaEH",
+          "weight": 1,
+          "expires": null,
+          "meta": null,
+          "effective_until": null,
+          "active": true
+        },
+        {
+          "type": "secp256k1",
+          "value": "STM5KKVdDK1TYAcj1g44Zjt69PXqtF2nz2e83irAzxKVGthnMzyb4",
+          "weight": 1,
+          "expires": "2026-11-20T12:00:00",
+          "meta": { "kind": "device", "signer": "https://signer.hive.blog", "label": "Chrome on Mac" },
+          "effective_until": "2026-11-20T12:00:00",
+          "active": true
+        },
+        {
+          "type": "secp256k1",
+          "value": "STM7qSGfZsdr1Hu1YpWEwX49RG8BQrRe8ZjFTwVNbXYh6wMGBadEq",
+          "weight": 1,
+          "expires": "2026-10-20T12:00:00",
+          "meta": { "kind": "device", "signer": "https://signer.hive.blog", "label": "Old phone" },
+          "effective_until": "2026-10-20T12:00:00",
+          "active": false
+        },
+        { "account": "did:hive:alice", "weight": 1, "effective_until": null, "active": true }
+      ]
+    }
+  }
+}

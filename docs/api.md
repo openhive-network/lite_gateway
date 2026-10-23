@@ -33,25 +33,30 @@ whichever gate of the default pool is free; nothing in the transaction names the
   `did:hive` actor (`wrong_signer`).
 - **Hive-signed methods** (`community_set_role`, `community_mute_post`) are never relayable.
 
+Authority edits (`lite_account.update_authority`: enrol a passkey-derived owner key, add,
+renew or sign out a device's posting key) take the same route: the lite account signs with
+the key the edited role's editors allow, and the gateway carries it.
+
 ## Endpoints
 
-| Method | Path                               | Purpose                                                                            |
-| ------ | ---------------------------------- | ---------------------------------------------------------------------------------- |
-| GET    | `/` , `/openapi.json`              | OpenAPI document                                                                   |
-| GET    | `/info` (alias `/api/lite-reply`)  | chain id, app namespace, pools, CAPTCHA policy, limits, `gate_account`             |
-| GET    | `/gates`                           | pool accounts and slot state                                                       |
-| GET    | `/gates/next?kind=&pool=`          | account to sign for next                                                           |
-| GET    | `/names/{name}/availability`       | lite + L1 grammar, lite registry, L1 accounts                                      |
-| POST   | `/reply` (alias `/api/lite-reply`) | relay a reply                                                                      |
-| POST   | `/post`                            | relay a root post (`parent_author` '', `parent_permlink` = community or first tag) |
-| POST   | `/edit`                            | re-post with new content + new attestation, same account and permlink              |
-| POST   | `/delete`                          | `delete_comment` + `retract_post`; tombstone blank-edit when L1 refuses the delete |
-| POST   | `/l2`                              | relay a lite-signed L2 transaction (lite_social ops) as one `custom_json`          |
-| GET    | `/queue/{id}`                      | state of a queued root post                                                        |
-| POST   | `/queue/{id}/post`                 | post a `ready` queued root post (re-signed request, or `{}`)                       |
-| DELETE | `/queue/{id}`                      | cancel a queued root post                                                          |
-| GET    | `/health`                          | database, app schemas, hived, per-pool posting readiness                           |
-| GET    | `/sync-status`                     | `{ last_block_num, last_block_time }` of the `lite_posts` context                  |
+| Method | Path                               | Purpose                                                                             |
+| ------ | ---------------------------------- | ----------------------------------------------------------------------------------- |
+| GET    | `/` , `/openapi.json`              | OpenAPI document                                                                    |
+| GET    | `/info` (alias `/api/lite-reply`)  | chain id, app namespace, pools, CAPTCHA policy, limits, `gate_account`              |
+| GET    | `/gates`                           | pool accounts and slot state                                                        |
+| GET    | `/gates/next?kind=&pool=`          | account to sign for next                                                            |
+| GET    | `/names/{name}/availability`       | lite + L1 grammar, lite registry, L1 accounts                                       |
+| GET    | `/names/{name}/authority`          | a lite account's current authority per role, members with `expires` / `meta`        |
+| POST   | `/reply` (alias `/api/lite-reply`) | relay a reply                                                                       |
+| POST   | `/post`                            | relay a root post (`parent_author` '', `parent_permlink` = community or first tag)  |
+| POST   | `/edit`                            | re-post with new content + new attestation, same account and permlink               |
+| POST   | `/delete`                          | `delete_comment` + `retract_post`; tombstone blank-edit when L1 refuses the delete  |
+| POST   | `/l2`                              | relay a lite-signed L2 transaction (lite_social, update_authority) as `custom_json` |
+| GET    | `/queue/{id}`                      | state of a queued root post                                                         |
+| POST   | `/queue/{id}/post`                 | post a `ready` queued root post (re-signed request, or `{}`)                        |
+| DELETE | `/queue/{id}`                      | cancel a queued root post                                                           |
+| GET    | `/health`                          | database, app schemas, hived, per-pool posting readiness                            |
+| GET    | `/sync-status`                     | `{ last_block_num, last_block_time }` of the `lite_posts` context                   |
 
 Request and response bodies for `/reply` are byte-compatible with the Denser v0 relay
 (`LiteReplyRequest` / `LiteReplyResponse` in `@hiveio/lite-account`); `captcha_token` is the
@@ -63,7 +68,7 @@ v0 codes: `invalid_request`, `content_mismatch`, `bad_signature`, `rate_limited`
 `permlink_taken`, `broadcast_failed`, `relay_unavailable`.
 
 New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403),
-`wrong_gateway` (409), `not_owner` (403), `not_found` (404), `name_taken` (409),
+`wrong_gateway` (409), `not_owner` (403), `not_found` (404; also an unknown name's authority), `name_taken` (409),
 `captcha_required` / `captcha_failed` (400), `edits_disabled` (501), `queue_not_ready` (409),
 `queue_resign_required` (409), `queue_expired` (410). `queued` (202) is not an error.
 
@@ -84,18 +89,31 @@ Checked in this order, all before anything is broadcast or counted:
 2. `tx.app` is in the allow-list (`app_not_relayed`) and every method is listed for it
    (`method_not_relayed`). `GET /info` → `limits.l2.apps`. Default
    (`LITE_GATEWAY_L2_APPS` unset): `lite_social` with its lite-signed methods, under the
-   deployment's namespace (posts app `lite_posts_test` → `lite_social_test`);
-3. every operation's `args.actor` is the same `did:lite:<name>` (`wrong_signer` for a
-   `did:hive` actor, `mixed_actors`, `invalid_request` for anything else); `expiration` within
+   deployment's namespace (posts app `lite_posts_test` → `lite_social_test`), and
+   `update_authority` under the deployment's account app id (`LITE_GATEWAY_ACCOUNT_APP`);
+3. every operation's actor is the same `did:lite:<name>`: `args.actor`, or for
+   `update_authority` (args `{ name, role, authority }`) `did:lite:<args.name>`
+   (`wrong_signer` for a `did:hive` actor, `mixed_actors`, `invalid_request` for anything else,
+   including an `update_authority` without `args.role`); `expiration` within
    `max_expiration_minutes` (`invalid_request`);
-4. the signatures, recovered over the L2 digest of the transaction as received, satisfy the
-   actor's **current posting authority** as the `lite_account` app has indexed it: direct key
-   members with weight ≥ threshold (`auth_failed`). An authority met only through account
-   members, or an account registered moments ago and not indexed yet, is refused;
+4. the signatures, recovered over the L2 digest of the transaction as received, satisfy, for
+   every operation, one of the authorities allowed to sign it, **current** as the
+   `lite_account` app has indexed them: direct key members with weight ≥ threshold
+   (`auth_failed`). A social operation needs the **posting** authority. An `update_authority`
+   needs the edited role's editors (`lite_account.editor_roles_for`): **owner** for `owner`
+   and `posting`, the declared editor roles for an app-defined role (`invalid_request` for a
+   role lite_account does not know); for `posting` the **posting** authority is accepted too.
+   The gateway does not interpret the member set: lite_account applies a posting-signed
+   posting edit only when it is the signers removing themselves and records any other as an
+   `auth_failed` receipt. A key member whose `expires` is at or before the time of
+   lite_account's head block does not count. An authority met only through account members,
+   or an account registered moments ago and not indexed yet, is refused;
 5. a ban (`banned`), the client brake (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT`, shared with the
-   other relay routes) and the per-DID limit `LITE_GATEWAY_L2_RATE` (default 30 per 600 s,
-   `limits.l2.rate`; `rate_limited` + `retry_after_s`). No CAPTCHA: the account passed it at
-   registration.
+   other relay routes) and the per-DID limit: `LITE_GATEWAY_AUTHORITY_RATE` (default 10 per
+   3600 s, `limits.l2.authority_rate`) for a transaction carrying `update_authority`,
+   `LITE_GATEWAY_L2_RATE` (default 30 per 600 s, `limits.l2.rate`) for every other one; the two
+   windows are separate (`rate_limited` + `retry_after_s`). No CAPTCHA: the account passed it
+   at registration.
 
 Then a gate is taken as for a reply (the default pool's next account, its reply slot: hived's
 per-author `custom_json` budget is shared with replies and their attestations) and ONE
@@ -108,9 +126,72 @@ for byte. Re-serialisation is harmless in any case: the signatures cover the JCS
 parsed `json`, and the gateway verifies the signatures over exactly the object it broadcasts.
 
 Answer: **202** `{ ok: true, trx_id, gate, app }`. Each relay is recorded in
-`lite_gateway.l2_relays (did, app, methods, gate, trx_id, relayed_at)`, the audit log and the
-per-DID window. Replays are not the gateway's business: the same signed transaction relayed
-twice is broadcast twice, and the app's receipt (`l2_seen_digests`) refuses the duplicate.
+`lite_gateway.l2_relays (did, app, methods, budget, gate, trx_id, relayed_at)`, the audit log
+and the per-DID windows (`budget` = `l2` or `authority`). Replays are not the gateway's
+business: the same signed transaction relayed twice is broadcast twice, and the app's receipt
+(`l2_seen_digests`) refuses the duplicate.
+
+## Lite account authority (`GET /names/{name}/authority`)
+
+Public, `cache-control: public, max-age=3`. From `lite_account.authority_view(name)`, the
+current version of every role:
+
+```json
+{
+  "ok": true,
+  "name": "brave-otter-4823",
+  "roles": {
+    "owner": {
+      "weight_threshold": 1,
+      "members": [
+        {
+          "type": "secp256k1",
+          "value": "STM…",
+          "weight": 1,
+          "expires": null,
+          "meta": { "kind": "passkey", "signer": "https://signer.hive.blog" },
+          "effective_until": null,
+          "active": true
+        }
+      ]
+    },
+    "posting": {
+      "weight_threshold": 1,
+      "members": [
+        {
+          "type": "secp256k1",
+          "value": "STM…",
+          "weight": 1,
+          "expires": "2026-11-20T12:00:00",
+          "meta": { "kind": "device", "signer": "https://signer.hive.blog", "label": "Chrome on Mac" },
+          "effective_until": "2026-11-20T12:00:00",
+          "active": true
+        },
+        { "account": "did:hive:alice", "weight": 1, "effective_until": null, "active": true }
+      ]
+    }
+  },
+  "head_block_time": "2026-10-23T12:00:00"
+}
+```
+
+A member that expired but was not rotated out yet is listed with `active: false` (it no longer
+counts; `effective_until` is its `expires`). Times are UTC, seconds, no zone; `head_block_time`
+is lite_account's head block. An unknown name answers 404 `not_found`.
+
+`@hiveio/lite-account` reads it with `readAuthority(gateway, name)` and builds the edits from
+that answer (so a client never guesses the member set), each ready for `signL2Transaction` and
+`relayL2`:
+
+| Builder                                                  | Role    | Result                                                                   | Sign with             |
+| -------------------------------------------------------- | ------- | ------------------------------------------------------------------------ | --------------------- |
+| `enrollRoot({ name, current, rootKey, backupKey? })`     | owner   | root key (+ backup), weight 1, threshold 1, `meta.kind` passkey / backup | the current owner     |
+| `addDevice({ name, current, deviceKey, expires, meta })` | posting | current members + the key with its `expires` / `meta`                    | owner                 |
+| `renewDevice({ name, current, deviceKey, expires })`     | posting | same members, that key's `expires` replaced                              | owner                 |
+| `removeDevice({ name, current, deviceKey })`             | posting | current members minus the key (sign-out)                                 | the device key itself |
+
+`meta` is provenance only (`kind`, `signer` origin, `label`), never a credential id; account
+members of the edited role are restated unchanged.
 
 ## Root-post queue
 

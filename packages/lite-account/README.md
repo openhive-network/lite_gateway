@@ -18,6 +18,11 @@ the gateway service and by frontends such as Denser:
   single calls).
 - `social` / `relayL2`: lite_social operations a lite account signs (`buildSocialOp`, signed with
   `signL2Operations`) and their relay through a gateway's `POST /l2`.
+- `authority` / `readAuthority`: a lite account's authority as a gateway serves it
+  (`GET /names/{name}/authority`) and the `update_authority` edits built from that answer:
+  `enrollRoot` (owner = passkey root key + optional backup), `addDevice`, `renewDevice` and
+  `removeDevice` (a device's posting key with `expires` / `meta`; removal is the sign-out shape
+  the device key may sign alone).
 - `tombstone`: the canonical content a gateway blank-edits a deleted comment to when L1 refuses
   `delete_comment`.
 

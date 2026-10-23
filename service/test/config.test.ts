@@ -24,28 +24,37 @@ describe('loadConfig', () => {
     expect(cfg.publicUrl).to.equal('/lite-gateway-api');
     expect(cfg.rootQueue).to.deep.equal({ depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 });
   });
-  it('relays lite_social under the deployed namespace by default, or the configured allow-list and rate', () => {
+  it('relays lite_social and update_authority under the deployed namespace by default, or the configured allow-list and rates', () => {
     const single = { ...BASE, LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster', LITE_GATEWAY_GATE_POSTING_WIF: '5K' };
     const release = loadConfig(single).l2;
-    expect(Object.keys(release.apps)).to.deep.equal(['lite_social']);
+    expect(Object.keys(release.apps)).to.deep.equal(['lite_social', 'lite_account']);
+    expect(release.apps.lite_account).to.deep.equal(['update_authority']);
     expect(release.apps.lite_social).to.include.members(['follow', 'unfollow', 'reblog', 'subscribe', 'set_profile']);
     expect(release.apps.lite_social).to.not.include('community_set_role');
     expect(release.apps.lite_social).to.not.include('community_mute_post');
     expect(release.rate).to.deep.equal({ max: 30, windowMs: 600_000 });
-    const test = loadConfig({ ...single, LITE_GATEWAY_POSTS_APP: 'lite_posts_test' }).l2;
-    expect(Object.keys(test.apps)).to.deep.equal(['lite_social_test']);
+    expect(release.authorityRate).to.deep.equal({ max: 10, windowMs: 3_600_000 });
+    const test = loadConfig({
+      ...single,
+      LITE_GATEWAY_POSTS_APP: 'lite_posts_test',
+      LITE_GATEWAY_ACCOUNT_APP: 'lite_account_test'
+    }).l2;
+    expect(Object.keys(test.apps)).to.deep.equal(['lite_social_test', 'lite_account_test']);
     const custom = loadConfig({
       ...single,
       LITE_GATEWAY_L2_APPS: '{"lite_social":["follow"],"my_game":["move"]}',
-      LITE_GATEWAY_L2_RATE: '5/60'
+      LITE_GATEWAY_L2_RATE: '5/60',
+      LITE_GATEWAY_AUTHORITY_RATE: '2/86400'
     }).l2;
     expect(custom).to.deep.equal({
       apps: { lite_social: ['follow'], my_game: ['move'] },
-      rate: { max: 5, windowMs: 60_000 }
+      rate: { max: 5, windowMs: 60_000 },
+      authorityRate: { max: 2, windowMs: 86_400_000 }
     });
     expect(() => loadConfig({ ...single, LITE_GATEWAY_L2_APPS: '{' })).to.throw(/L2_APPS is not JSON/);
     expect(() => loadConfig({ ...single, LITE_GATEWAY_L2_APPS: '{"Bad App":["x"]}' })).to.throw(/L2_APPS/);
     expect(() => loadConfig({ ...single, LITE_GATEWAY_L2_RATE: '30 per 10m' })).to.throw(/LITE_GATEWAY_L2_RATE/);
+    expect(() => loadConfig({ ...single, LITE_GATEWAY_AUTHORITY_RATE: '10' })).to.throw(/LITE_GATEWAY_AUTHORITY_RATE/);
   });
   it('reads the root-post queue settings; depth 0 turns the queue off, a zero tick is refused', () => {
     const single = { ...BASE, LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster', LITE_GATEWAY_GATE_POSTING_WIF: '5K' };

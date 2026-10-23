@@ -106,9 +106,9 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     ).rejects.toThrow(/posts_delete_mode_check/);
   });
 
-  it('counts L2 relays per DID within the window, atomically, and frees a dropped one', async () => {
+  it('counts L2 relays per DID and budget within the window, atomically, and frees a dropped one', async () => {
     const limit = { max: 3, windowMs: 600_000 };
-    const take = () => takeL2RelaySlot(db, 'did:lite:itest-l2', 'lite_social', ['follow'], limit);
+    const take = () => takeL2RelaySlot(db, 'did:lite:itest-l2', 'l2', 'lite_social', ['follow'], limit);
     const concurrent = await Promise.all([take(), take(), take(), take(), take()]);
     const taken = concurrent.flatMap((slot) => (slot.taken ? [slot.id] : []));
     expect(taken).to.have.length(3);
@@ -124,9 +124,40 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     await dropL2Relay(db, second ?? '');
     expect((await take()).taken).to.equal(true);
     expect((await take()).taken).to.equal(false);
-    expect((await takeL2RelaySlot(db, 'did:lite:itest-l2-other', 'lite_social', ['follow'], limit)).taken).to.equal(
-      true
+    expect(
+      (await takeL2RelaySlot(db, 'did:lite:itest-l2-other', 'l2', 'lite_social', ['follow'], limit)).taken
+    ).to.equal(true);
+    const authority = await takeL2RelaySlot(
+      db,
+      'did:lite:itest-l2',
+      'authority',
+      'lite_account',
+      ['update_authority'],
+      {
+        max: 1,
+        windowMs: 600_000
+      }
     );
+    expect(authority.taken).to.equal(true);
+    const budgets = await db.query<{ budget: string; n: number }>(
+      `SELECT budget, count(*)::int AS n FROM lite_gateway.l2_relays WHERE did = 'did:lite:itest-l2' GROUP BY budget ORDER BY budget`
+    );
+    expect(budgets).to.deep.equal([
+      { budget: 'authority', n: 1 },
+      { budget: 'l2', n: 3 }
+    ]);
+    const authorityAgain = await takeL2RelaySlot(
+      db,
+      'did:lite:itest-l2',
+      'authority',
+      'lite_account',
+      ['update_authority'],
+      {
+        max: 1,
+        windowMs: 600_000
+      }
+    );
+    expect(authorityAgain.taken).to.equal(false);
   });
 
   it('disables accounts whose keys are gone from the configuration', async () => {
@@ -165,7 +196,11 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     enableEdits: true,
     rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
     rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 },
-    l2: { apps: { lite_social: ['follow'] }, rate: { max: 30, windowMs: 600_000 } },
+    l2: {
+      apps: { lite_social: ['follow'] },
+      rate: { max: 30, windowMs: 600_000 },
+      authorityRate: { max: 10, windowMs: 3_600_000 }
+    },
     logLevel: 'silent'
   };
   let trx = 0;
@@ -355,7 +390,11 @@ describe.skipIf(!url)('pool readiness (integration)', () => {
     enableEdits: true,
     rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
     rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24, ...rootQueue },
-    l2: { apps: { lite_social: ['follow'] }, rate: { max: 30, windowMs: 600_000 } },
+    l2: {
+      apps: { lite_social: ['follow'] },
+      rate: { max: 30, windowMs: 600_000 },
+      authorityRate: { max: 10, windowMs: 3_600_000 }
+    },
     logLevel: 'silent'
   });
   const seed = async (sql: string, params: unknown[] = []) => {

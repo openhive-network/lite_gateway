@@ -89,7 +89,8 @@ table in the HAF repo lists the remaining open ones.
 
 - Authority lookups against the lite_account app for edits and deletes (lets any current
   posting key edit, not only the attesting device key). `POST /l2` already checks a relayed
-  transaction against the actor's current posting keys (direct key members only).
+  transaction against the actor's current, unexpired keys (direct key members only): posting,
+  or the edited role's editors for `lite_account.update_authority`.
 - Tiered pools: modelled as several pools; promotion rules not written.
 - CAPTCHA provider for the public deployment (Turnstile implemented; hCaptcha would be a
   second `CaptchaVerifier`).

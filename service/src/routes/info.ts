@@ -1,8 +1,23 @@
-import { isValidHiveAccountName, isValidLiteName } from '@hiveio/lite-account';
+import {
+  isValidHiveAccountName,
+  isValidLiteName,
+  type AuthorityMemberView,
+  type AuthorityRoleView,
+  type LiteAuthorityView
+} from '@hiveio/lite-account';
 import type { FastifyInstance } from 'fastify';
 import { listGateways, nextGateway, type PostKind } from '../db/gateways';
-import { l1AccountExists, liteNameExists } from '../db/haf';
+import {
+  contextHead,
+  l1AccountExists,
+  LITE_ACCOUNT_CONTEXT,
+  liteAuthorityMembers,
+  liteNameExists,
+  type LiteAuthorityMemberRow
+} from '../db/haf';
+import { fail } from '../errors';
 import type { RelayDeps } from '../relay/service';
+import { answer } from './relay';
 import { L2_MAX_OPERATIONS, L2_MAX_TX_BYTES } from '../relay/validate';
 
 function kindOf(value: unknown): PostKind {
@@ -11,6 +26,30 @@ function kindOf(value: unknown): PostKind {
 
 function poolOf(value: unknown): string {
   return typeof value === 'string' && value !== '' ? value : 'default';
+}
+
+/** How long a client or cache may reuse a GET /names/{name}/authority answer (about a block). */
+const AUTHORITY_MAX_AGE_S = 3;
+
+function memberView(row: LiteAuthorityMemberRow): AuthorityMemberView {
+  const common = { weight: row.weight, effective_until: row.effective_until, active: row.active };
+  if (row.member_type === 'account') return { account: row.ref_did ?? '', ...common };
+  return {
+    type: row.member_type,
+    value: row.public_key ?? '',
+    expires: row.expires,
+    meta: row.meta,
+    ...common
+  };
+}
+
+function rolesView(rows: LiteAuthorityMemberRow[]): Record<string, AuthorityRoleView> {
+  const roles: Record<string, AuthorityRoleView> = {};
+  for (const row of rows) {
+    const role = (roles[row.role] ??= { weight_threshold: row.weight_threshold, members: [] });
+    role.members.push(memberView(row));
+  }
+  return roles;
 }
 
 export function registerInfoRoutes(app: FastifyInstance, deps: RelayDeps, spec: Record<string, unknown>): void {
@@ -41,6 +80,7 @@ export function registerInfoRoutes(app: FastifyInstance, deps: RelayDeps, spec: 
         l2: {
           apps: cfg.l2.apps,
           rate: { max: cfg.l2.rate.max, window_s: cfg.l2.rate.windowMs / 1000 },
+          authority_rate: { max: cfg.l2.authorityRate.max, window_s: cfg.l2.authorityRate.windowMs / 1000 },
           max_tx_bytes: L2_MAX_TX_BYTES,
           max_operations: L2_MAX_OPERATIONS
         }
@@ -78,4 +118,16 @@ export function registerInfoRoutes(app: FastifyInstance, deps: RelayDeps, spec: 
       l1_taken: l1Taken
     };
   });
+
+  app.get<{ Params: { name: string } }>('/names/:name/authority', (request, reply) =>
+    answer(deps, request, reply, async (): Promise<LiteAuthorityView> => {
+      const name = request.params.name;
+      if (!isValidLiteName(name)) fail('not_found', `no lite account ${name}`);
+      const rows = await liteAuthorityMembers(db, name);
+      if (rows.length === 0 && !(await liteNameExists(db, name))) fail('not_found', `no lite account ${name}`);
+      const head = await contextHead(db, LITE_ACCOUNT_CONTEXT);
+      reply.header('cache-control', `public, max-age=${AUTHORITY_MAX_AGE_S}`);
+      return { ok: true, name, roles: rolesView(rows), head_block_time: head?.blockTime ?? null };
+    })
+  );
 }

@@ -49,7 +49,11 @@ const cfg: GatewayConfig = {
   enableEdits: true,
   rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
   rootQueue: { depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 },
-  l2: { apps: { lite_social: ['follow', 'unfollow', 'reblog'] }, rate: { max: 2, windowMs: 600_000 } },
+  l2: {
+    apps: { lite_social: ['follow', 'unfollow', 'reblog'] },
+    rate: { max: 2, windowMs: 600_000 },
+    authorityRate: { max: 10, windowMs: 3_600_000 }
+  },
   logLevel: 'silent'
 };
 

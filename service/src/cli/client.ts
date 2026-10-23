@@ -19,6 +19,10 @@
  *   node dist/client.mjs l2            --gateway URL --identity FILE --name NAME --method M --args JSON
  *                                      [--app APP] [--actor DID] [--other-key] [--save-tx FILE]
  *   node dist/client.mjs l2            --gateway URL --tx FILE
+ *   node dist/client.mjs authority     --gateway URL --name NAME
+ *   node dist/client.mjs authority-edit --gateway URL --identity FILE --name NAME
+ *                                      --action enroll-root|add-device|renew-device|remove-device --key FILE
+ *                                      [--sign-with owner|posting|FILE] [--expires-in-s S] [--label L]
  *
  * A root post whose gate slot is taken is queued by the gateway: `post` then prints the ticket
  * ({ code: 'queued', queue_id, due_at, state, position }) as one JSON line on stderr and waits
@@ -36,6 +40,13 @@
  * first relayed app (GET /info limits.l2.apps, or --app) and relays it through POST /l2;
  * --save-tx writes the signed transaction to FILE, and `--tx FILE` relays such a file again.
  *
+ * `authority` prints GET /names/NAME/authority. `authority-edit` reads it and builds the
+ * lite_account.update_authority edit of --action for the key in --key (a { publicKey, wif } file,
+ * created on first use): the root key for enroll-root, a device's posting key otherwise
+ * (add-device/renew-device: expires in --expires-in-s, default 86400). It signs with the
+ * identity's owner or posting key or the key in a FILE (--sign-with; default: owner, and the
+ * --key itself for remove-device, the sign-out) and relays it through POST /l2.
+ *
  * `health` prints GET /health (also its 503 body) and exits 1 unless `status` is `ok`.
  *
  * Output is one JSON document on stdout; a failed relay call prints the gateway's error
@@ -43,20 +54,27 @@
  * registered after the first accepted post.
  */
 import {
+  addDevice,
   buildLiteDeleteRequest,
   buildLiteEditRequest,
   buildLiteReplyRequest,
   cancelLiteQueued,
   createLiteIdentity,
+  enrollRoot,
   getLiteQueueEntry,
   generateKeyPair,
   l2Expiration,
   LiteRelayError,
   postLiteRootPost,
+  readAuthority,
+  removeDevice,
+  renewDevice,
   signL2Operations,
+  signL2Transaction,
   waitForLiteQueue,
   type CommentContent,
   type JcsValue,
+  type L2SignedFields,
   type LiteIdentity
 } from '@hiveio/lite-account';
 import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -342,11 +360,65 @@ async function l2(gateway: string, opts: Map<string, string>) {
   return postJson(`${gateway}/l2`, { tx, client_id: `cli:${identity.postingPublicKey}` }, l2RelayedSchema);
 }
 
+const keyFileSchema = z.object({ publicKey: z.string(), wif: z.string() });
+type KeyFile = z.infer<typeof keyFileSchema>;
+
+/** A { publicKey, wif } file, created with a fresh key pair on first use (mode 0600). */
+function loadKey(file: string): KeyFile {
+  if (existsSync(file)) return keyFileSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+  const key = generateKeyPair();
+  writeFileSync(file, JSON.stringify({ publicKey: key.publicKey, wif: key.wif }, null, 2));
+  chmodSync(file, 0o600);
+  return { publicKey: key.publicKey, wif: key.wif };
+}
+
+const CLI_SIGNER = 'lite-gateway-client';
+
+/** GET /names/NAME/authority; the gateway's error body (e.g. not_found) on failure. */
+async function authority(gateway: string, name: string) {
+  try {
+    return await readAuthority(gateway, name);
+  } catch (error) {
+    return relayErrorBody(error);
+  }
+}
+
+/** Build --action's update_authority from the current authority, sign it (--sign-with) and relay it. */
+async function authorityEdit(gateway: string, opts: Map<string, string>) {
+  const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
+  const info = infoSchema.parse(await getJson(`${gateway}/info`));
+  const current = await readAuthority(gateway, identity.name);
+  const action = need(opts, 'action');
+  const key = loadKey(need(opts, 'key'));
+  const tx = { app: info.apps.account, expiration: l2Expiration(10) };
+  const base = { name: identity.name, current, ...tx };
+  const expires = l2Expiration(Number(opts.get('expires-in-s') ?? '86400') / 60);
+  const label = opts.get('label');
+  let fields: L2SignedFields;
+  if (action === 'enroll-root') {
+    fields = enrollRoot({ ...base, rootKey: { key: key.publicKey, signer: CLI_SIGNER } });
+  } else if (action === 'add-device') {
+    const meta = { kind: 'device', signer: CLI_SIGNER, ...(label === undefined ? {} : { label }) };
+    fields = addDevice({ ...base, deviceKey: key.publicKey, expires, meta });
+  } else if (action === 'renew-device') {
+    fields = renewDevice({ ...base, deviceKey: key.publicKey, expires });
+  } else if (action === 'remove-device') {
+    fields = removeDevice({ ...base, deviceKey: key.publicKey });
+  } else {
+    throw new Error(`unknown --action ${action}`);
+  }
+  const signWith = opts.get('sign-with') ?? (action === 'remove-device' ? need(opts, 'key') : 'owner');
+  const wif =
+    signWith === 'owner' ? identity.ownerWif : signWith === 'posting' ? identity.postingWif : loadKey(signWith).wif;
+  const signed = signL2Transaction(fields, info.chain_id, [wif]);
+  return postJson(`${gateway}/l2`, { tx: signed, client_id: `cli:${identity.postingPublicKey}` }, l2RelayedSchema);
+}
+
 async function main(argv: readonly string[]): Promise<number> {
   const { command, opts } = parseArgs(argv);
   if (command === 'help') {
     console.log(
-      'commands: info | availability --name N | health | reply | post | edit | delete | l2 | queue-status | queue-cancel ...  (see source header)'
+      'commands: info | availability --name N | health | reply | post | edit | delete | l2 | authority | authority-edit | queue-status | queue-cancel ...  (see source header)'
     );
     return 0;
   }
@@ -381,15 +453,24 @@ async function main(argv: readonly string[]): Promise<number> {
       if (!result.ok && !('code' in result && result.code === 'queued')) exitCode = 1;
       break;
     }
+    case 'authority': {
+      const result = await authority(gateway, need(opts, 'name'));
+      output = result;
+      if (!result.ok) exitCode = 1;
+      break;
+    }
     case 'edit':
     case 'delete':
-    case 'l2': {
+    case 'l2':
+    case 'authority-edit': {
       const result =
         command === 'edit'
           ? await edit(gateway, opts)
           : command === 'delete'
             ? await remove(gateway, opts)
-            : await l2(gateway, opts);
+            : command === 'l2'
+              ? await l2(gateway, opts)
+              : await authorityEdit(gateway, opts);
       output = result;
       if (!result.ok) exitCode = 1;
       break;
