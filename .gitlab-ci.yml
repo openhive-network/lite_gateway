@@ -15,7 +15,9 @@ variables:
   # haf!1014) + the checkouts of HAF (test-tools harness only) and the three apps the gateway
   # relies on. HAF images are tagged by the last commit touching HAF sources (tests excluded),
   # so the tag below is develop's last source commit, not necessarily its head.
-  HAF_TESTNET_IMAGE: 'registry.gitlab.syncad.com/hive/haf/testnet:6f476cfd'
+  # The v-l2-… tag survives hive/haf's registry cleanup (sha-named tags are deleted after
+  # 7 days; this is the same manifest the former testnet:6f476cfd named).
+  HAF_TESTNET_IMAGE: 'registry.gitlab.syncad.com/hive/haf/testnet:v-l2-6f476cfd'
   HAF_COMMIT: 'develop'
   L2_FRAMEWORK_PROJECT: 'hive/l2_framework'
   L2_FRAMEWORK_COMMIT: 'master'
