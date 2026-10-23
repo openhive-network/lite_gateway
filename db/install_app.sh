@@ -70,10 +70,10 @@ GRANT USAGE ON SCHEMA ${SCHEMA} TO "${SERVICE_ROLE}";
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${SCHEMA} TO "${SERVICE_ROLE}";
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${SCHEMA} TO "${SERVICE_ROLE}";
 SELECT format('GRANT USAGE ON SCHEMA %I TO %I', split_part(obj, '.', 1), '${SERVICE_ROLE}')
-FROM unnest(ARRAY['lite_account.lite_accounts', 'lite_account.lite_authority_threshold', 'lite_account.lite_authority_key', 'lite_posts.bridge_gates', 'lite_posts.bridge_posts', 'lite_posts.attested_posts']) AS obj
+FROM unnest(ARRAY['lite_account.lite_accounts', 'lite_account.lite_authority_threshold', 'lite_account.lite_authority_key', 'lite_account.lite_authority_account', 'lite_posts.bridge_gates', 'lite_posts.bridge_posts', 'lite_posts.attested_posts']) AS obj
 WHERE to_regclass(obj) IS NOT NULL \gexec
 SELECT format('GRANT SELECT ON %s TO %I', obj, '${SERVICE_ROLE}')
-FROM unnest(ARRAY['lite_account.lite_accounts', 'lite_account.lite_authority_threshold', 'lite_account.lite_authority_key', 'lite_posts.bridge_gates', 'lite_posts.bridge_posts', 'lite_posts.attested_posts']) AS obj
+FROM unnest(ARRAY['lite_account.lite_accounts', 'lite_account.lite_authority_threshold', 'lite_account.lite_authority_key', 'lite_account.lite_authority_account', 'lite_posts.bridge_gates', 'lite_posts.bridge_posts', 'lite_posts.attested_posts']) AS obj
 WHERE to_regclass(obj) IS NOT NULL \gexec
 SQL
 
