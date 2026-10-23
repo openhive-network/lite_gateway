@@ -34,6 +34,14 @@ Scenarios:
                   business); another key -> auth_failed, a did:hive actor -> wrong_signer, an
                   unlisted method -> method_not_relayed (none of them broadcast); the per-DID
                   limit (lowered to L2_RATE_MAX here) -> rate_limited.
+  authority     : erin (a fresh lite account) reads /names/erin/authority, enrols a passkey root
+                  key as owner through /l2 (a posting-signed owner edit -> auth_failed first),
+                  adds a short-lived and a long-lived device posting key with the root key; a
+                  posting-signed addition is relayed and refused on chain (auth_failed receipt);
+                  once the short one expires the read shows it active: false and the gateway
+                  refuses its signature; the long one signs itself out (applied, gone from the
+                  read); the authority window (AUTHORITY_RATE_MAX) -> rate_limited while erin's
+                  social ops are still relayed; an unknown name -> 404.
   sync-status   : the uniform haf_api_node probe follows the lite_posts context.
 
 Env (set by run_e2e_test.sh):
@@ -80,6 +88,8 @@ ROOT_INTERVAL_S = 25
 SIGN_WINDOW_S = 15
 # per-DID /l2 relays per window: small, so the limit is reached in a few relays
 L2_RATE_MAX = 4
+# per-DID authority edits per window (a separate window)
+AUTHORITY_RATE_MAX = 5
 
 
 # --------------------------------------------------------------------------- #
@@ -254,6 +264,24 @@ def relayed_custom_jsons(session, app_id: str) -> list[dict]:
         {"t": CUSTOM_JSON_OP, "id": app_id}).mappings().all()]
 
 
+def receipt_status(session, schema: str, trx_id: str):
+    """The app's receipt status for the custom_json of L1 transaction `trx_id`."""
+    return scalar(session,
+                  f"SELECT r.status FROM {schema}.l2_receipts r "
+                  "JOIN hive.operations_view o ON o.id = r.l1_op_id "
+                  "JOIN hive.transactions_view t ON t.block_num = o.block_num AND t.trx_in_block = o.trx_in_block "
+                  "WHERE t.trx_hash = decode(:h, 'hex')", h=trx_id)
+
+
+def key_of(path: Path) -> str:
+    return json.loads(path.read_text())["publicKey"]
+
+
+def members(authority: dict, role: str) -> dict[str, dict]:
+    """The role's key members by public key."""
+    return {m["value"]: m for m in authority["roles"][role]["members"] if "value" in m}
+
+
 def attested_did(session, l1_author: str, permlink: str):
     return scalar(session, "SELECT lite_author_did FROM lite_posts.attested_posts WHERE l1_author=:a AND permlink=:p",
                   a=l1_author, p=permlink)
@@ -316,6 +344,7 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
         "LITE_GATEWAY_QUEUE_SIGN_WINDOW_S": str(SIGN_WINDOW_S),
         "LITE_GATEWAY_QUEUE_TICK_MS": "1000",
         "LITE_GATEWAY_L2_RATE": f"{L2_RATE_MAX}/600",
+        "LITE_GATEWAY_AUTHORITY_RATE": f"{AUTHORITY_RATE_MAX}/3600",
         "LITE_GATEWAY_LOG_LEVEL": "debug",
     }
     gw = Gateway(tmp_path, env, tmp_path / "gateway.log")
@@ -519,3 +548,82 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert on_chain[0]["json"] == sent.read_text() and on_chain[1]["json"] == sent.read_text(), on_chain
     assert scalar(session, "SELECT count(*) FROM lite_gateway.l2_relays WHERE did='did:lite:alice' "
                            "AND app=:a AND methods = ARRAY['follow'] AND trx_id IS NOT NULL", a=LS) == L2_RATE_MAX
+
+    # ---- authority edits through /l2: erin enrols a root key, adds devices, signs one out ----
+    _, info = gw.client("info")
+    assert info["limits"]["l2"]["apps"][LA] == ["update_authority"], info
+    assert info["limits"]["l2"]["authority_rate"] == {"max": AUTHORITY_RATE_MAX, "window_s": 3600}, info
+    erin = tmp_path / "erin.json"
+    rc, joined = gw.client("reply", "--identity", str(erin), "--name", "erin", "--parent", "initminer/base",
+                           "--body", "erin joins")
+    assert rc == 0 and joined["ok"] is True, joined
+    settle(init_node, haf_node)
+    erin_keys = json.loads(erin.read_text())
+    rc, auth = gw.client("authority", "--name", "erin")
+    assert rc == 0 and auth["name"] == "erin" and auth["head_block_time"], auth
+    assert list(members(auth, "owner")) == [erin_keys["ownerPublicKey"]], auth
+    assert members(auth, "posting")[erin_keys["postingPublicKey"]]["active"] is True, auth
+    rc, unknown = gw.client("authority", "--name", "nobody-here")
+    assert rc == 1 and unknown["code"] == "not_found", unknown
+
+    edit = ("authority-edit", "--identity", str(erin), "--name", "erin")
+    root, short, long = tmp_path / "root.json", tmp_path / "device-short.json", tmp_path / "device-long.json"
+    rc, refused = gw.client(*edit, "--action", "enroll-root", "--key", str(root), "--sign-with", "posting")
+    assert rc == 1 and refused["code"] == "auth_failed", refused
+    rc, enrolled = gw.client(*edit, "--action", "enroll-root", "--key", str(root))
+    assert rc == 0 and enrolled == {"ok": True, "trx_id": enrolled["trx_id"], "gate": GATE, "app": LA}, enrolled
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, enrolled["trx_id"]) == "applied"
+    rc, auth = gw.client("authority", "--name", "erin")
+    owner = members(auth, "owner")
+    assert list(owner) == [key_of(root)], auth
+    assert owner[key_of(root)]["meta"] == {"kind": "passkey", "signer": "lite-gateway-client"}, auth
+
+    rc, added = gw.client(*edit, "--action", "add-device", "--key", str(short), "--sign-with", str(root),
+                          "--expires-in-s", "45", "--label", "short-lived")
+    assert rc == 0 and added["ok"] is True, added
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, added["trx_id"]) == "applied"
+    rc, added_long = gw.client(*edit, "--action", "add-device", "--key", str(long), "--sign-with", str(root))
+    assert rc == 0 and added_long["ok"] is True, added_long
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, added_long["trx_id"]) == "applied"
+    rc, auth = gw.client("authority", "--name", "erin")
+    device = members(auth, "posting")[key_of(short)]
+    assert device["active"] is True and device["meta"]["label"] == "short-lived", auth
+    assert device["expires"] and device["effective_until"] == device["expires"], auth
+    assert members(auth, "posting")[key_of(long)]["active"] is True, auth
+
+    # a posting key may only remove itself: an addition it signs is relayed, and refused on chain
+    rc, sneaky = gw.client(*edit, "--action", "add-device", "--key", str(tmp_path / "device-x.json"),
+                           "--sign-with", str(long))
+    assert rc == 0 and sneaky["ok"] is True, sneaky
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, sneaky["trx_id"]) == "auth_failed"
+
+    # past the short key's expires (lite_account's head block time): listed inactive, not accepted
+    while seconds_until(device["expires"] + "Z") > -6:
+        init_node.wait_number_of_blocks(1)
+    settle(init_node, haf_node)
+    rc, auth = gw.client("authority", "--name", "erin")
+    expired = members(auth, "posting")[key_of(short)]
+    assert expired["active"] is False and expired["effective_until"] == device["expires"], auth
+    rc, stale = gw.client(*edit, "--action", "remove-device", "--key", str(short))
+    assert rc == 1 and stale["code"] == "auth_failed", stale
+
+    # sign-out: the long-lived device removes itself with its own key
+    rc, signed_out = gw.client(*edit, "--action", "remove-device", "--key", str(long))
+    assert rc == 0 and signed_out["ok"] is True, signed_out
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, signed_out["trx_id"]) == "applied"
+    rc, auth = gw.client("authority", "--name", "erin")
+    assert key_of(long) not in members(auth, "posting") and key_of(short) in members(auth, "posting"), auth
+
+    # enrol, two additions, the refused addition and the sign-out filled the authority window
+    rc, limited = gw.client(*edit, "--action", "renew-device", "--key", str(short), "--sign-with", str(root))
+    assert rc == 1 and limited["code"] == "rate_limited", limited
+    rc, social = gw.client("l2", "--identity", str(erin), "--name", "erin", "--method", "follow",
+                           "--app", LS, "--args", json.dumps({"following": "did:lite:alice"}))
+    assert rc == 0 and social["ok"] is True, social
+    assert scalar(session, "SELECT count(*) FROM lite_gateway.l2_relays WHERE did='did:lite:erin' "
+                           "AND budget='authority' AND trx_id IS NOT NULL") == AUTHORITY_RATE_MAX

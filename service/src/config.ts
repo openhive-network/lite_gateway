@@ -5,6 +5,7 @@ import {
   LITE_SOCIAL_APP,
   LITE_SOCIAL_METHODS,
   MAINNET_CHAIN_ID,
+  UPDATE_AUTHORITY_METHOD,
   type LiteAppIds
 } from '@hiveio/lite-account';
 import { z } from 'zod';
@@ -24,6 +25,11 @@ const ACCOUNT = /^[a-z][a-z0-9.-]{2,15}$/;
 
 const boolish = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
 const count = (def: number) => z.coerce.number().int().nonnegative().default(def);
+const rate = (def: string) =>
+  z
+    .string()
+    .regex(/^\d+\/[1-9]\d*$/, 'expected <max>/<window_s>')
+    .default(def);
 
 const envSchema = z.object({
   LITE_GATEWAY_HOST: z.string().default('::'),
@@ -72,14 +78,13 @@ const envSchema = z.object({
   LITE_GATEWAY_QUEUE_RETENTION_H: count(24),
   /**
    * POST /l2: the L2 apps and methods this gateway relays, as JSON { "<app id>": ["<method>", ...] }
-   * (default: lite_social's lite-signed methods under the deployed namespace), and the per-DID
-   * limit "<max>/<window_s>" on relays.
+   * (default: lite_social's lite-signed methods under the deployed namespace and
+   * lite_account.update_authority), and the per-DID limits "<max>/<window_s>" on relays: one
+   * window for lite_account.update_authority, one for everything else.
    */
   LITE_GATEWAY_L2_APPS: z.string().optional(),
-  LITE_GATEWAY_L2_RATE: z
-    .string()
-    .regex(/^\d+\/[1-9]\d*$/, 'expected <max>/<window_s>')
-    .default('30/600'),
+  LITE_GATEWAY_L2_RATE: rate('30/600'),
+  LITE_GATEWAY_AUTHORITY_RATE: rate('10/3600'),
   LITE_GATEWAY_LOG_LEVEL: z.string().default('info')
 });
 
@@ -126,8 +131,10 @@ export type GatewayConfig = {
 export type L2RelayConfig = {
   /** Relayable methods per L2 app id (= the custom_json id the gateway broadcasts under). */
   apps: Record<string, string[]>;
-  /** Successful relays per actor DID within the window. */
+  /** Successful relays per actor DID within the window (all but authority edits). */
   rate: RateLimit;
+  /** Successful lite_account.update_authority relays per actor DID within their own window. */
+  authorityRate: RateLimit;
 };
 
 export type RootQueueConfig = {
@@ -165,17 +172,23 @@ function loadGates(env: Env, readFile: (path: string) => string): GateKey[] {
 
 /**
  * The default relay allow-list: lite_social's lite-signed methods under the deployment's
- * namespace, which the posts app id carries (lite_posts_test -> lite_social_test).
+ * namespace, which the posts app id carries (lite_posts_test -> lite_social_test), and
+ * lite_account's update_authority under the deployment's account app id.
  */
-function defaultL2Apps(postsApp: string): Record<string, string[]> {
-  const suffix = postsApp.startsWith(LITE_POSTS_APP) ? postsApp.slice(LITE_POSTS_APP.length) : '';
-  return { [`${LITE_SOCIAL_APP}${suffix}`]: [...LITE_SOCIAL_METHODS] };
+function defaultL2Apps(apps: LiteAppIds): Record<string, string[]> {
+  const suffix = apps.posts.startsWith(LITE_POSTS_APP) ? apps.posts.slice(LITE_POSTS_APP.length) : '';
+  return { [`${LITE_SOCIAL_APP}${suffix}`]: [...LITE_SOCIAL_METHODS], [apps.account]: [UPDATE_AUTHORITY_METHOD] };
+}
+
+function parseRate(value: string): RateLimit {
+  const [max = '0', windowS = '0'] = value.split('/');
+  return { max: Number(max), windowMs: Number(windowS) * 1000 };
 }
 
 function loadL2(e: Env): L2RelayConfig {
   let apps: Record<string, string[]>;
   if (e.LITE_GATEWAY_L2_APPS === undefined) {
-    apps = defaultL2Apps(e.LITE_GATEWAY_POSTS_APP);
+    apps = defaultL2Apps({ account: e.LITE_GATEWAY_ACCOUNT_APP, posts: e.LITE_GATEWAY_POSTS_APP });
   } else {
     let json: unknown;
     try {
@@ -190,8 +203,7 @@ function loadL2(e: Env): L2RelayConfig {
   for (const app of Object.keys(apps)) {
     if (!APP_ID.test(app)) throw new Error(`lite-gateway: L2 app id ${app} is not a valid custom_json id`);
   }
-  const [max = '0', windowS = '0'] = e.LITE_GATEWAY_L2_RATE.split('/');
-  return { apps, rate: { max: Number(max), windowMs: Number(windowS) * 1000 } };
+  return { apps, rate: parseRate(e.LITE_GATEWAY_L2_RATE), authorityRate: parseRate(e.LITE_GATEWAY_AUTHORITY_RATE) };
 }
 
 export function loadConfig(

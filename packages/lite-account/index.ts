@@ -3,6 +3,7 @@ export * from './lib/digest.js';
 export * from './lib/keys.js';
 export * from './lib/sign.js';
 export * from './lib/ops.js';
+export * from './lib/authority.js';
 export * from './lib/names.js';
 export * from './lib/permlink.js';
 export * from './lib/relay.js';
