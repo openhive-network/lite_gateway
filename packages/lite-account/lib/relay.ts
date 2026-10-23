@@ -1,3 +1,4 @@
+import type { LiteAuthorityView } from './authority.js';
 import type { CommentContent } from './digest.js';
 import type { L2Transaction } from './ops.js';
 
@@ -60,7 +61,8 @@ export type LiteReplyErrorCode =
   | 'method_not_relayed'
   | 'mixed_actors'
   | 'wrong_signer'
-  | 'auth_failed';
+  | 'auth_failed'
+  | 'not_found';
 
 type LiteRelayFailure = { ok: false; code: LiteReplyErrorCode; message: string };
 export type LiteRelayOk = { ok: true; trx_id: string; l1_author: string; permlink: string };
@@ -215,4 +217,13 @@ export function postLiteDelete(
 export function relayL2(gateway: string, tx: L2Transaction, clientId?: string): Promise<LiteL2Relayed> {
   const request: LiteL2RelayRequest = clientId === undefined ? { tx } : { tx, client_id: clientId };
   return relayOrThrow(`${gateway.replace(/\/+$/, '')}/l2`, postInit(request));
+}
+
+/**
+ * GET a lite account's current authority (`/names/{name}/authority`): the `current` the
+ * authority builders (enrollRoot, addDevice, renewDevice, removeDevice) restate. Throws
+ * LiteRelayError (`not_found` for an unknown name).
+ */
+export function readAuthority(gateway: string, name: string): Promise<LiteAuthorityView> {
+  return relayOrThrow(`${gateway.replace(/\/+$/, '')}/names/${encodeURIComponent(name)}/authority`);
 }

@@ -1,3 +1,4 @@
+import type { MemberMeta } from '@hiveio/lite-account';
 import type { Queryable } from './client';
 
 /**
@@ -17,8 +18,9 @@ export type LiteAuthority = { threshold: number; keys: { publicKey: Uint8Array; 
 
 /**
  * The lite account's current (`valid_to IS NULL`) authority for `role` as the lite_account app
- * has indexed it, or undefined when the account or role is unknown. Account members
- * (delegation to another DID) are not read.
+ * has indexed it, or undefined when the account or role is unknown. Key members whose
+ * `expires` is at or before the time of lite_account's head block are left out (they no
+ * longer count on chain). Account members (delegation to another DID) are not read.
  */
 export async function liteAuthority(db: Queryable, name: string, role: string): Promise<LiteAuthority | undefined> {
   const thresholds = await db.query<{ weight_threshold: number }>(
@@ -29,11 +31,58 @@ export async function liteAuthority(db: Queryable, name: string, role: string): 
   const threshold = thresholds[0]?.weight_threshold;
   if (threshold === undefined) return undefined;
   const keys = await db.query<{ public_key: Uint8Array; weight: number }>(
-    `SELECT public_key, weight FROM lite_account.lite_authority_key
-      WHERE name = $1 AND role = $2 AND member_type = 'secp256k1' AND valid_to IS NULL`,
-    [name, role]
+    `WITH head AS (
+       SELECT b.created_at AS t
+         FROM hafd.contexts c JOIN hive.blocks_view b ON b.num = c.current_block_num
+        WHERE c.name = $3)
+     SELECT public_key, weight FROM lite_account.lite_authority_key
+      WHERE name = $1 AND role = $2 AND member_type = 'secp256k1' AND valid_to IS NULL
+        AND (expires IS NULL OR expires > (SELECT t FROM head))`,
+    [name, role, LITE_ACCOUNT_CONTEXT]
   );
   return { threshold, keys: keys.map((k) => ({ publicKey: k.public_key, weight: k.weight })) };
+}
+
+/**
+ * The roles whose authority may edit `role` (lite_account's editor_roles_for: owner for the
+ * built-in owner/posting, the declared editors for an app-defined role), or undefined for a
+ * role lite_account does not know.
+ */
+export async function liteEditorRoles(db: Queryable, role: string): Promise<string[] | undefined> {
+  const rows = await db.query<{ editors: string[] | null }>(`SELECT lite_account.editor_roles_for($1) AS editors`, [
+    role
+  ]);
+  return rows[0]?.editors ?? undefined;
+}
+
+/** One current member of a lite account's authority, as lite_account.authority_view reports it. */
+export type LiteAuthorityMemberRow = {
+  role: string;
+  member_type: string;
+  public_key: string | null;
+  ref_did: string | null;
+  weight: number;
+  weight_threshold: number;
+  expires: string | null;
+  meta: MemberMeta | null;
+  effective_until: string | null;
+  active: boolean;
+};
+
+/**
+ * Every member of the account's current authority versions (including members that expired
+ * but were not rotated out yet; `active` says whether one still counts at lite_account's head
+ * block), ordered by role. Times are UTC, seconds, no zone.
+ */
+export async function liteAuthorityMembers(db: Queryable, name: string): Promise<LiteAuthorityMemberRow[]> {
+  return db.query<LiteAuthorityMemberRow>(
+    `SELECT role, member_type, public_key, ref_did, weight, weight_threshold,
+            to_char(expires, 'YYYY-MM-DD"T"HH24:MI:SS') AS expires, meta,
+            to_char(effective_until, 'YYYY-MM-DD"T"HH24:MI:SS') AS effective_until, active
+       FROM lite_account.authority_view($1)
+      WHERE valid_to IS NULL`,
+    [name]
+  );
 }
 
 export async function l1AccountExists(db: Queryable, name: string): Promise<boolean> {

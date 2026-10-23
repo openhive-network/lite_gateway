@@ -6,6 +6,7 @@ import {
   LITE_DID_PREFIX,
   LiteRelayValidationError,
   recoverPublicKey,
+  UPDATE_AUTHORITY_METHOD,
   validateLiteReply,
   type RelayRequest,
   type ValidatedReply
@@ -125,11 +126,25 @@ export function validateTombstoneAttest(
 export const L2_MAX_TX_BYTES = 16 * 1024;
 export const L2_MAX_OPERATIONS = 10;
 
-/** A relayable L2 transaction: its one lite actor, its methods and the keys that signed it. */
-export type ValidatedL2 = { did: string; name: string; methods: string[]; signers: string[] };
+/**
+ * A relayable L2 transaction: its one lite actor, its methods, the keys that signed it, and
+ * the roles its lite_account.update_authority operations edit (empty for any other transaction).
+ */
+export type ValidatedL2 = { did: string; name: string; methods: string[]; signers: string[]; authorityRoles: string[] };
 
-function l2Actor(tx: L2RelayRequest['tx']): { did: string; name: string } {
-  const actors = tx.operations.map((op) => op.args.actor);
+type L2Op = L2RelayRequest['tx']['operations'][number];
+
+/**
+ * The DID an operation acts for: `args.actor`, except for update_authority, which names the
+ * edited lite account in `args.name`.
+ */
+function opActor(op: L2Op, authorityOp: boolean): unknown {
+  if (!authorityOp) return op.args.actor;
+  const name = op.args.name;
+  return typeof name === 'string' ? `${LITE_DID_PREFIX}${name}` : undefined;
+}
+
+function l2Actor(actors: unknown[]): { did: string; name: string } {
   if (actors.some((a) => typeof a === 'string' && a.startsWith('did:hive:'))) {
     fail('wrong_signer', 'a did:hive actor signs and broadcasts its own custom_json; the gateway relays did:lite only');
   }
@@ -139,10 +154,19 @@ function l2Actor(tx: L2RelayRequest['tx']): { did: string; name: string } {
     !first.startsWith(LITE_DID_PREFIX) ||
     !isValidLiteName(first.slice(LITE_DID_PREFIX.length))
   ) {
-    fail('invalid_request', 'every operation needs args.actor = did:lite:<name>');
+    fail(
+      'invalid_request',
+      'every operation needs args.actor = did:lite:<name> (update_authority: args.name = <name>)'
+    );
   }
   if (actors.some((a) => a !== first)) fail('mixed_actors', 'every operation must have the same actor');
   return { did: first, name: first.slice(LITE_DID_PREFIX.length) };
+}
+
+function authorityRole(op: L2Op): string {
+  const role = op.args.role;
+  if (typeof role !== 'string' || role === '') fail('invalid_request', 'update_authority needs args.role');
+  return role;
 }
 
 function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: string): string[] {
@@ -166,12 +190,12 @@ function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: 
  * The checks of POST /l2 that need no database: caps, the app/method allow-list, one did:lite
  * actor, expiration, and the signer keys recovered over the digest of `raw` -- the transaction
  * exactly as received and as it will be broadcast (`tx` is its schema-checked view). Whether
- * those keys satisfy the actor's posting authority is checked against lite_account afterwards.
+ * those keys satisfy the actor's authorities is checked against lite_account afterwards.
  */
 export function validateL2Relay(
   tx: L2RelayRequest['tx'],
   raw: Record<string, unknown>,
-  cfg: Pick<GatewayConfig, 'chainId' | 'maxExpirationMinutes' | 'l2'>,
+  cfg: Pick<GatewayConfig, 'chainId' | 'apps' | 'maxExpirationMinutes' | 'l2'>,
   nowMs = Date.now()
 ): ValidatedL2 {
   if (new TextEncoder().encode(JSON.stringify(raw)).length > L2_MAX_TX_BYTES)
@@ -183,7 +207,9 @@ export function validateL2Relay(
   const methods = tx.operations.map((op) => op.method);
   const refused = methods.find((m) => !allowed.includes(m));
   if (refused !== undefined) fail('method_not_relayed', `this gateway does not relay ${tx.app}.${refused}`);
-  const actor = l2Actor(tx);
+  const isAuthorityOp = (op: L2Op): boolean => tx.app === cfg.apps.account && op.method === UPDATE_AUTHORITY_METHOD;
+  const actor = l2Actor(tx.operations.map((op) => opActor(op, isAuthorityOp(op))));
+  const authorityRoles = tx.operations.filter(isAuthorityOp).map(authorityRole);
   checkExpiration(tx.expiration, cfg.maxExpirationMinutes, nowMs);
-  return { ...actor, methods, signers: l2Signers(raw, tx.signatures, cfg.chainId) };
+  return { ...actor, methods, signers: l2Signers(raw, tx.signatures, cfg.chainId), authorityRoles };
 }

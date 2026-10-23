@@ -3,15 +3,20 @@ import type { Db, Queryable } from './client';
 
 export type L2RelaySlot = { taken: true; id: string } | { taken: false; retryAfterS: number };
 
+/** The per-DID window a relay counts against: social ops, or lite_account authority edits. */
+export type L2RelayBudget = 'l2' | 'authority';
+
 /**
- * Count one relay against `did`'s window, atomically: a row is inserted (gate and trx_id NULL)
- * only while fewer than `limit.max` relays of the DID fall inside the window. Concurrent calls
+ * Count one relay against `did`'s `budget` window, atomically: a row is inserted (gate and
+ * trx_id NULL) only while fewer than `limit.max` relays of the DID in that budget fall inside
+ * the window. Concurrent calls
  * for one DID serialize on a transaction-scoped advisory lock. Complete the row with
  * completeL2Relay after the broadcast, or drop it with dropL2Relay when the relay fails.
  */
 export async function takeL2RelaySlot(
   db: Db,
   did: string,
+  budget: L2RelayBudget,
   app: string,
   methods: string[],
   limit: RateLimit
@@ -27,17 +32,18 @@ export async function takeL2RelaySlot(
               EXTRACT(EPOCH FROM (min(relayed_at) + make_interval(secs => $2) - (SELECT at FROM clock)))::float8
                 AS retry_after_s
          FROM (SELECT relayed_at FROM lite_gateway.l2_relays
-                WHERE did = $1 AND relayed_at > (SELECT at FROM clock) - make_interval(secs => $2)
+                WHERE did = $1 AND budget = $4
+                  AND relayed_at > (SELECT at FROM clock) - make_interval(secs => $2)
                 ORDER BY relayed_at DESC LIMIT $3) AS recent`,
-      [did, limit.windowMs / 1000, limit.max]
+      [did, limit.windowMs / 1000, limit.max, budget]
     );
     const row = window[0];
     if (row && row.hits >= limit.max)
       return { taken: false, retryAfterS: Math.max(1, Math.ceil(row.retry_after_s ?? 1)) };
     const inserted = await tx.query<{ id: string }>(
-      `INSERT INTO lite_gateway.l2_relays (did, app, methods, relayed_at)
-       VALUES ($1, $2, $3::text[], clock_timestamp()) RETURNING id::text AS id`,
-      [did, app, methods]
+      `INSERT INTO lite_gateway.l2_relays (did, app, methods, budget, relayed_at)
+       VALUES ($1, $2, $3::text[], $4, clock_timestamp()) RETURNING id::text AS id`,
+      [did, app, methods, budget]
     );
     const id = inserted[0]?.id;
     if (id === undefined) throw new Error('takeL2RelaySlot: insert returned no row');

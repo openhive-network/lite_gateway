@@ -300,6 +300,22 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           }
         }
       },
+      '/names/{name}/authority': {
+        get: {
+          tags: ['info'],
+          summary: "A lite account's current authority",
+          description:
+            "From lite_account.authority_view: every role's current version, its threshold and members. A member that expired but was not rotated out yet is listed with active: false; effective_until is its expires. Cacheable for a few seconds.",
+          parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            '200': { description: 'ok', content: { 'application/json': { schema: ref('LiteAuthority') } } },
+            '404': {
+              description: 'not_found: no such lite account',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
+        }
+      },
       '/reply': {
         post: {
           tags: ['relay'],
@@ -410,7 +426,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a lite-signed L2 transaction (e.g. lite_social ops)',
           description:
-            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy that lite account's current posting authority in lite_account (auth_failed), all checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID (limits.l2.rate; rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate.",
+            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, a current authority of that lite account in lite_account (auth_failed): posting for a social operation; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). Direct key members whose expires is at or before lite_account's head block time do not count. All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate.",
           requestBody: jsonBody('L2RelayRequest'),
           responses: {
             '202': { description: 'broadcast', content: { 'application/json': { schema: ref('L2Relayed') } } },
@@ -577,6 +593,12 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
                       description: 'relays per actor DID within window_s',
                       properties: { max: { type: 'integer' }, window_s: { type: 'integer' } }
                     },
+                    authority_rate: {
+                      type: 'object',
+                      description:
+                        'lite_account.update_authority relays per actor DID within window_s (a separate window)',
+                      properties: { max: { type: 'integer' }, window_s: { type: 'integer' } }
+                    },
                     max_tx_bytes: { type: 'integer' },
                     max_operations: { type: 'integer' }
                   }
@@ -638,6 +660,46 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
             l1_grammar_ok: { type: 'boolean' },
             lite_taken: { type: 'boolean' },
             l1_taken: { type: 'boolean' }
+          }
+        },
+        LiteAuthority: {
+          type: 'object',
+          required: ['ok', 'name', 'roles', 'head_block_time'],
+          properties: {
+            ok: { type: 'boolean', const: true },
+            name: { type: 'string' },
+            roles: {
+              type: 'object',
+              additionalProperties: {
+                type: 'object',
+                required: ['weight_threshold', 'members'],
+                properties: {
+                  weight_threshold: { type: 'integer' },
+                  members: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      required: ['weight', 'effective_until', 'active'],
+                      description: 'a key member (type, value, expires, meta) or an account member (account)',
+                      properties: {
+                        type: { type: 'string', description: 'key members: the proof type, e.g. secp256k1' },
+                        value: { type: 'string', description: 'key members: the public key' },
+                        account: { type: 'string', description: 'account members: the delegated-to DID or L1 name' },
+                        weight: { type: 'integer' },
+                        expires: { type: ['string', 'null'], description: 'key members: UTC, seconds, no zone' },
+                        meta: {
+                          type: ['object', 'null'],
+                          description: 'key members: provenance (kind, signer, label)'
+                        },
+                        effective_until: { type: ['string', 'null'] },
+                        active: { type: 'boolean', description: 'counts at head_block_time' }
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            head_block_time: { type: ['string', 'null'], description: "lite_account's head block time" }
           }
         },
         Health: {

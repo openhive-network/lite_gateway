@@ -28,7 +28,23 @@ export type L2SignedFields = {
 
 export type L2Transaction = L2SignedFields & { signatures: string[] };
 
-export type KeyMember = { member: { type: 'secp256k1'; value: string }; weight: number };
+/**
+ * Optional provenance of a key member, stored and returned verbatim by lite_account (at most
+ * 2048 bytes in JCS form). Convention: `kind` (passkey / device / backup), `signer` (the
+ * signer origin that holds the key) and `label`. Never a credential id.
+ */
+export type MemberMeta = JcsObject & { kind?: string; signer?: string; label?: string };
+
+/**
+ * A key member of an authority. `expires` (UTC, seconds, no zone: the l2Expiration format)
+ * makes the member stop counting from that block time on; lite_account refuses it on owner.
+ */
+export type KeyMember = {
+  member: { type: 'secp256k1'; value: string };
+  weight: number;
+  expires?: string;
+  meta?: MemberMeta;
+};
 export type Authority = { weight_threshold: number; key_auths: KeyMember[]; account_auths: JcsValue[] };
 
 /** L2 expiration timestamp: ISO-8601 seconds precision, UTC, no zone suffix (Hive style). */
