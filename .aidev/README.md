@@ -39,43 +39,35 @@ the unit suite until the project has coverage tooling (`@vitest/coverage-v8`).
 
 ## The runtime image
 
-Every suite runs in the digest-pinned
-`registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests` image of
-`runtime/Dockerfile`, as `docker run --network none --user <uid>:<gid>`: Node 22, pnpm
-through corepack, the pnpm store of `pnpm-lock.yaml`, shellcheck and psql.
-`.aidev/pnpm-deps.sh` installs `node_modules` offline from that store.
+Every suite runs in an image of `runtime/Dockerfile` built on
+`registry.gitlab.syncad.com/hive/common-ci-configuration/node-test-tools:develop`, the
+image CI's node jobs use, as `docker run --network none --user <uid>:<gid>`: the base's
+node and pnpm, the pnpm store of `pnpm-lock.yaml`, shellcheck and psql.
+`.aidev/pnpm-deps.sh` installs `node_modules` offline from that store. Neither the
+Dockerfile nor this profile pins a tool version: they are hive/common-ci-configuration's
+(its `docker-bake.hcl`). `package.json#packageManager` has to name the pnpm the base
+carries, since a run has no network to fetch another.
 
-### Changing dependencies (lockfile + digest bump)
+`project.yaml` follows that base (`environment.base`, `follow: true`): AIDEV resolves the
+tag to a digest before every run and builds the Dockerfile on it, rebuilding when the tag,
+the Dockerfile or an input (`environment.inputs`) moves, with no commit here. See
+ai/aidev `docs/operations/project-test-runtimes.md`, *A followed base*.
 
-The image's inputs are `environment.inputs` in `project.yaml`: `pnpm-lock.yaml`,
-`pnpm-workspace.yaml`, `.npmrc`, `package.json#packageManager` (that field only) and
-`.aidev/runtime/Dockerfile`. They must name the same files `input_hash` in
-`runtime/build.sh` hashes; a change to one list is a change to the other. AIDEV
-refuses a commit that moves an input without a matching `environment.image`
-(`*_runtime_lockstep`), and one that moves the image while no input moved.
+### The seed pin
 
-When only `pnpm-lock.yaml` moved, AIDEV's quick and full gates try, in order (the
-`packages:` declaration in `project.yaml`):
+`environment.image` is the seed: what AIDEV reads before a slot is resolved (pull host
+admission, the health row), not the image the suites run in. It never has to move once
+the followed base is approved. To make one — or when the approved declaration does not
+follow a base yet and an input moved — build it by hand, in the same commit:
 
-1. `current_image` — `pnpm install --offline --frozen-lockfile` in the pinned image,
-   without network. If it succeeds (a workspace link, a package already in the
-   store), the suites run in that image unchanged.
-2. `package_cache` — `pnpm fetch` into a per-lockfile docker volume seeded from the
-   image's `/opt/pnpm-store`, then the offline install again; the suites run in the
-   pinned image with that store mounted read-only.
-3. rebuild — when neither answered, or another input moved (`packageManager`,
-   `pnpm-workspace.yaml`, `.npmrc`, the Dockerfile): the gate runs
-   `.aidev/runtime/build.sh --push` itself and commits the new `environment.image`,
-   provided `build.sh` is unchanged from `aidev/integration`'s.
-
-Rebuild by hand, in the same commit as the input change, when the gate cannot: the
-commit edits `runtime/build.sh` (AIDEV runs only the approved script), the lock moves
-outside AIDEV, or the rebuild is switched off on the worker:
-
-1. Run `.aidev/runtime/build.sh --push` (needs push rights on the registry). It prints
+1. Run `.aidev/runtime/build.sh --push` (needs push rights on the registry). It builds on
+   `environment.base` and prints
    `registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests@sha256:<digest>`, building
    and pushing only when the input-hash tag (`aidev-<hash>`) is not already there.
 2. Put that reference in `project.yaml`'s `environment.image`.
+
+`input_hash` in `runtime/build.sh` hashes the files `environment.inputs` names; a change
+to one list is a change to the other.
 
 `environment` (its `inputs` and `packages` included) is a protected class: AIDEV
 applies the *approved* base's declaration, so a change to it lands on
