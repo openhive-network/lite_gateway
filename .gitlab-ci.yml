@@ -9,7 +9,6 @@ variables:
   GIT_STRATEGY: fetch
   GIT_DEPTH: 0
   GIT_CLONE_PATH: $CI_BUILDS_DIR/fetch/$CI_RUNNER_SHORT_TOKEN/$CI_CONCURRENT_ID/$CI_PROJECT_PATH
-  NODE_IMAGE: 'node:22-alpine'
   # End-to-end test (scripts/run_e2e_test.sh): a testnet HAF image carrying the l2_framework
   # crypto C functions (hive.l2_transaction_digest / l2_pubkey_to_bytea, in HAF develop since
   # haf!1014) + the checkouts of HAF (test-tools harness only) and the three apps the gateway
@@ -25,6 +24,9 @@ variables:
   LITE_ACCOUNT_COMMIT: 'master'
   LITE_POSTS_PROJECT: 'hive/lite_posts'
   LITE_POSTS_COMMIT: 'master'
+
+# Tool versions (node, pnpm, shellcheck, Docker) come from hive/common-ci-configuration's
+# images and templates at develop; this file pins none of its own.
 
 # Branch pipelines (the template below), except for AIDEV's branches: ai/* and session/*
 # are verified by AIDEV itself (.aidev/), and aidev/integration runs CI only when started
@@ -45,6 +47,7 @@ include:
     file:
       - '/templates/docker_image_jobs.gitlab-ci.yml'
       - '/templates/npm_projects.gitlab-ci.yml'
+      - '/templates/haf_app_testing.gitlab-ci.yml'
 
 default:
   hooks:
@@ -61,11 +64,10 @@ default:
         )
 
 .node_job:
-  image: $NODE_IMAGE
+  image: ${NODE_TEST_TOOLS_IMAGE}
   variables:
     GIT_SUBMODULE_STRATEGY: none
   before_script:
-    - corepack enable
     - pnpm install --frozen-lockfile
   cache:
     key: pnpm-store
@@ -83,19 +85,10 @@ lint:
     - pnpm typecheck
 
 lint_bash_scripts:
+  extends: .haf_app_lint_bash
   stage: lint
-  image: koalaman/shellcheck-alpine:latest
   variables:
-    GIT_SUBMODULE_STRATEGY: none
-  script:
-    - find . -name .git -type d -prune -o -name node_modules -type d -prune -o -type f -name
-      \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
-  artifacts:
-    paths:
-      - shellcheck-checkstyle-result.xml
-    when: always
-  tags:
-    - public-runner-docker
+    LINT_SCRIPTS_DIR: '.'
 
 # Unit tests (package + service). The database integration test runs only when a
 # LITE_GATEWAY_TEST_DB_URL with db/install_app.sh applied is provided (see test_db below).
@@ -124,7 +117,7 @@ test_db:
     POSTGRES_HOST_AUTH_METHOD: trust
     LITE_GATEWAY_TEST_DB_URL: postgresql://haf_admin@postgres:5432/haf_block_log
   script:
-    - apk add --no-cache bash postgresql-client
+    - apt-get update && apt-get install -y --no-install-recommends postgresql-client
     # a bare PostgreSQL has no HAF role groups; create the one the installer attaches to
     - psql "$LITE_GATEWAY_TEST_DB_URL" -c "CREATE ROLE hive_applications_group;"
     - bash db/install_app.sh --postgres-url="$LITE_GATEWAY_TEST_DB_URL"

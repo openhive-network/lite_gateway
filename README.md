@@ -11,7 +11,7 @@ This repository holds:
 
 | Path                     | What                                                                                                  |
 | ------------------------ | ----------------------------------------------------------------------------------------------------- |
-| `service/`               | the gateway HTTP service (Node 22 / TypeScript / Fastify / PostgreSQL)                                |
+| `service/`               | the gateway HTTP service (Node 24 / TypeScript / Fastify / PostgreSQL)                                |
 | `packages/lite-account/` | `@hiveio/lite-account`: the protocol package frontends and the service share (moved here from Denser) |
 | `db/`                    | the service's PostgreSQL schema (`lite_gateway`, not a HAF context) and installer                     |
 | `haf_api_node/`          | compose include + notes for running it in the haf_api_node stack                                      |
