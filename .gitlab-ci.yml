@@ -47,7 +47,6 @@ include:
     file:
       - '/templates/docker_image_jobs.gitlab-ci.yml'
       - '/templates/npm_projects.gitlab-ci.yml'
-      - '/templates/haf_app_testing.gitlab-ci.yml'
 
 default:
   hooks:
@@ -84,11 +83,22 @@ lint:
     - pnpm format
     - pnpm typecheck
 
+# ccc's .haf_app_lint_bash can't be included without HAF's data-preparation templates
+# (haf_app_testing.gitlab-ci.yml extends them), so this runs ccc's shellcheck directly.
 lint_bash_scripts:
-  extends: .haf_app_lint_bash
   stage: lint
+  image: ${PYTHON_TEST_TOOLS_IMAGE}
   variables:
-    LINT_SCRIPTS_DIR: '.'
+    GIT_SUBMODULE_STRATEGY: none
+  script:
+    - find . -name .git -type d -prune -o -name node_modules -type d -prune -o -type f -name
+      \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
+  artifacts:
+    paths:
+      - shellcheck-checkstyle-result.xml
+    when: always
+  tags:
+    - public-runner-docker
 
 # Unit tests (package + service). The database integration test runs only when a
 # LITE_GATEWAY_TEST_DB_URL with db/install_app.sh applied is provided (see test_db below).
