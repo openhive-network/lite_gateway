@@ -42,7 +42,7 @@ async function authorityEditors(deps: RelayDeps, role: string): Promise<string[]
  * for update_authority. Direct, unexpired key members only, so an authority met only through
  * account members is refused, and so is an account whose registration is not indexed yet.
  */
-async function requireSignerAuthority(deps: RelayDeps, v: ValidatedL2): Promise<void> {
+export async function requireSignerAuthority(deps: RelayDeps, v: ValidatedL2): Promise<void> {
   const editorSets = v.authorityRoles.length < v.methods.length ? [['posting']] : [];
   for (const role of new Set(v.authorityRoles)) editorSets.push(await authorityEditors(deps, role));
   const keys = v.signers.map((s) => decodePublicKey(s));
@@ -67,10 +67,29 @@ async function claimL2Gate(deps: RelayDeps): Promise<{ gate: GateKey; previous: 
 }
 
 /**
+ * Broadcast `raw` as ONE custom_json `app` through the default pool's next gate, its reply slot
+ * claimed (hived's per-author custom_json budget is shared with replies and their
+ * attestations). Throws the GatewayError of a busy pool, or the broadcast's own error after
+ * giving the slot back.
+ */
+export async function broadcastL2(
+  deps: RelayDeps,
+  app: string,
+  raw: Record<string, unknown>
+): Promise<{ gate: GateKey; trxId: string }> {
+  const { gate, previous } = await claimL2Gate(deps);
+  try {
+    return { gate, trxId: await deps.broadcaster.relayL2(gate, app, JSON.stringify(raw)) };
+  } catch (error) {
+    await releaseGateway(deps.db, gate.account, 'reply', previous);
+    throw error;
+  }
+}
+
+/**
  * Relay a lite-signed L2 transaction: validated, its signers checked against the actor's
  * authorities before anything is spent, counted against the actor's window (authority edits
- * have their own), then broadcast as ONE custom_json through a gate's reply slot (hived's
- * per-author custom_json budget is shared with replies and their attestations). `raw` is the transaction as received;
+ * have their own), then broadcast through a gate (broadcastL2). `raw` is the transaction as received;
  * its JSON text is the custom_json `json`, and the signatures cover the JCS form of that same
  * value, which is what the L2 apps recompute.
  */
@@ -88,24 +107,17 @@ export async function relayL2(deps: RelayDeps, req: L2RelayRequest, raw: Record<
     const what = budget === 'authority' ? 'authority edits' : 'relays';
     fail('rate_limited', `at most ${limit.max} ${what} per ${limit.windowMs / 1000} s`, slot.retryAfterS);
   }
-  let claimed: { gate: GateKey; previous: Date | null };
+  let relayed: { gate: GateKey; trxId: string };
   try {
-    claimed = await claimL2Gate(deps);
+    relayed = await broadcastL2(deps, app, raw);
   } catch (error) {
     await dropL2Relay(db, slot.id);
-    throw error;
-  }
-  const { gate, previous } = claimed;
-  let trxId: string;
-  try {
-    trxId = await deps.broadcaster.relayL2(gate, app, JSON.stringify(raw));
-  } catch (error) {
-    await releaseGateway(db, gate.account, 'reply', previous);
-    await dropL2Relay(db, slot.id);
-    deps.log.error({ err: error, did: v.did, gate: gate.account, app }, 'L2 relay broadcast failed');
+    if (error instanceof GatewayError) throw error;
+    deps.log.error({ err: error, did: v.did, app }, 'L2 relay broadcast failed');
     const message = error instanceof Error ? error.message : 'broadcast failed';
     throw new GatewayError('broadcast_failed', shortErrorMessage(message));
   }
+  const { gate, trxId } = relayed;
   await completeL2Relay(db, slot.id, gate.account, trxId);
   deps.log.info({ trxId, did: v.did, gate: gate.account, app, methods: v.methods }, 'L2 transaction relayed');
   return { ok: true, trx_id: trxId, gate: gate.account, app };

@@ -1,6 +1,17 @@
 import type { LiteAuthorityView } from './authority.js';
 import type { CommentContent } from './digest.js';
+import {
+  callRelay,
+  gatewayPath,
+  LiteRelayError,
+  postInit,
+  relayOrThrow,
+  type LiteQueueReason,
+  type LiteRelayFailure
+} from './http.js';
 import type { L2Transaction } from './ops.js';
+
+export { LiteRelayError, type LiteQueueReason, type LiteReplyErrorCode } from './http.js';
 
 /**
  * Frontend → relay contract for posting a bridged reply (instant-comment spec Part B,
@@ -45,26 +56,6 @@ export type LiteDeleteRequest = {
   client_id?: string;
 };
 
-export type LiteReplyErrorCode =
-  | 'invalid_request'
-  | 'content_mismatch'
-  | 'bad_signature'
-  | 'rate_limited'
-  | 'permlink_taken'
-  | 'broadcast_failed'
-  | 'relay_unavailable'
-  | 'queue_not_ready'
-  | 'queue_resign_required'
-  | 'queue_expired'
-  | 'too_large'
-  | 'app_not_relayed'
-  | 'method_not_relayed'
-  | 'mixed_actors'
-  | 'wrong_signer'
-  | 'auth_failed'
-  | 'not_found';
-
-type LiteRelayFailure = { ok: false; code: LiteReplyErrorCode; message: string };
 export type LiteRelayOk = { ok: true; trx_id: string; l1_author: string; permlink: string };
 
 export type LiteReplyResponse = LiteRelayOk | LiteRelayFailure;
@@ -93,9 +84,6 @@ export type LiteQueued = {
   message: string;
 };
 
-/** Why a queue entry ended without a post. */
-export type LiteQueueReason = 'sign_window_elapsed' | 'wait_exceeded' | 'cancelled';
-
 type LiteQueueEntryBase = { ok: true; id: string; due_at: string };
 
 /** GET /queue/:id. `ready`: a gate is reserved until `ready_until`; sign for `gate_account` and post. */
@@ -104,49 +92,6 @@ export type LiteQueueEntry =
   | (LiteQueueEntryBase & { state: 'ready'; gate_account: string; ready_until: string })
   | (LiteQueueEntryBase & { state: 'done'; trx_id: string; l1_author: string; permlink: string })
   | (LiteQueueEntryBase & { state: 'expired' | 'cancelled'; reason: LiteQueueReason });
-
-export class LiteRelayError extends Error {
-  constructor(
-    public readonly code: LiteReplyErrorCode,
-    message: string,
-    /** Set when a queued root post ended without being posted. */
-    public readonly reason?: LiteQueueReason
-  ) {
-    super(message);
-    this.name = 'LiteRelayError';
-  }
-}
-
-function isRelayResponse<R extends { ok: true }, F extends { ok: false }>(value: unknown): value is R | F {
-  return typeof value === 'object' && value !== null && 'ok' in value;
-}
-
-async function callRelay<R extends { ok: true }, F extends { ok: false } = LiteRelayFailure>(
-  url: string,
-  init?: RequestInit
-): Promise<R | F> {
-  let response: Response;
-  try {
-    response = await fetch(url, init);
-  } catch (error) {
-    throw new LiteRelayError('relay_unavailable', error instanceof Error ? error.message : 'relay unreachable');
-  }
-  const payload: unknown = await response.json().catch(() => null);
-  if (!isRelayResponse<R, F>(payload)) {
-    throw new LiteRelayError('relay_unavailable', `unexpected relay response (HTTP ${response.status})`);
-  }
-  return payload;
-}
-
-function postInit(request: unknown): RequestInit {
-  return { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request) };
-}
-
-async function relayOrThrow<R extends { ok: true }>(url: string, init?: RequestInit): Promise<R> {
-  const payload = await callRelay<R>(url, init);
-  if (!payload.ok) throw new LiteRelayError(payload.code, payload.message);
-  return payload;
-}
 
 function postToRelay<R extends LiteRelayOk>(endpoint: string, request: unknown): Promise<R> {
   return relayOrThrow(endpoint, postInit(request));
@@ -170,7 +115,7 @@ export async function postLiteRootPost(endpoint: string, request: LiteReplyReque
 }
 
 function queueUrl(baseUrl: string, id: string): string {
-  return `${baseUrl.replace(/\/+$/, '')}/queue/${encodeURIComponent(id)}`;
+  return gatewayPath(baseUrl, `/queue/${encodeURIComponent(id)}`);
 }
 
 /** GET a queued root post's state; throws LiteRelayError (e.g. an unknown id). */
@@ -216,7 +161,7 @@ export function postLiteDelete(
  */
 export function relayL2(gateway: string, tx: L2Transaction, clientId?: string): Promise<LiteL2Relayed> {
   const request: LiteL2RelayRequest = clientId === undefined ? { tx } : { tx, client_id: clientId };
-  return relayOrThrow(`${gateway.replace(/\/+$/, '')}/l2`, postInit(request));
+  return relayOrThrow(gatewayPath(gateway, '/l2'), postInit(request));
 }
 
 /**
@@ -225,5 +170,5 @@ export function relayL2(gateway: string, tx: L2Transaction, clientId?: string): 
  * LiteRelayError (`not_found` for an unknown name).
  */
 export function readAuthority(gateway: string, name: string): Promise<LiteAuthorityView> {
-  return relayOrThrow(`${gateway.replace(/\/+$/, '')}/names/${encodeURIComponent(name)}/authority`);
+  return relayOrThrow(gatewayPath(gateway, `/names/${encodeURIComponent(name)}/authority`));
 }

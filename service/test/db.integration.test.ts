@@ -5,6 +5,7 @@ import { noneCaptcha } from '../src/captcha';
 import type { GatewayConfig } from '../src/config';
 import { createDb, type Db } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
+import { dropGraduation, markCreated, markFailed, markLinked, takeGraduationSlot } from '../src/db/graduations';
 import { consumeQuota, refundQuota, touchIdentity } from '../src/db/identities';
 import { completeL2Relay, dropL2Relay, takeL2RelaySlot } from '../src/db/l2-relays';
 import { findPost, markDeleted, markEdited, recordPost } from '../src/db/posts';
@@ -13,6 +14,7 @@ import { GatewayError } from '../src/errors';
 import { cancelQueued, postQueued, queueStatus, relayRootPost, type RelayQueued } from '../src/relay/queue';
 import { readiness } from '../src/relay/readiness';
 import type { RelayDeps, RelayOk } from '../src/relay/service';
+import { GRADUATION_OFF } from './fakes';
 
 /**
  * Runs only against a real database with db/install_app.sh applied:
@@ -172,6 +174,59 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
   });
 });
 
+describe.skipIf(!url)('graduation attempts (integration)', () => {
+  let db: Db;
+  const clear = () => db.query(`DELETE FROM lite_gateway.graduations WHERE did LIKE 'did:lite:itest-%'`);
+  beforeAll(async () => {
+    db = createDb(url ?? '');
+    await clear();
+  });
+  afterAll(async () => {
+    await clear();
+    await db.end();
+  });
+
+  it('allows one attempt per DID per hour and caps creations per 24 h, failed ones excepted', async () => {
+    const counted = await db.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM lite_gateway.graduations WHERE NOT failed AND attempted_at > now() - interval '1 day'`
+    );
+    const cap = (counted[0]?.n ?? 0) + 2;
+    const take = (did: string) => takeGraduationSlot(db, `did:lite:${did}`, did, cap);
+
+    // concurrent attempts of one DID: exactly one is admitted
+    const concurrent = await Promise.all([take('itest-g1'), take('itest-g1'), take('itest-g1')]);
+    const admitted = concurrent.flatMap((slot) => (slot.taken ? [slot.id] : []));
+    expect(admitted).to.have.length(1);
+    const refused = concurrent.find((slot) => !slot.taken);
+    expect(refused).to.deep.include({ taken: false, refusal: 'rate_limited' });
+    if (refused && !refused.taken) expect(refused.retryAfterS).to.be.within(3599, 3600);
+    await markCreated(db, admitted[0] ?? '', 'claimed', '0.000 HIVE', 'itest-create');
+    await markLinked(db, admitted[0] ?? '', 'itest-link');
+    const rows = await db.query<{ path: string; fee: string; create_trx_id: string; link_trx_id: string }>(
+      `SELECT path, fee, create_trx_id, link_trx_id FROM lite_gateway.graduations WHERE id = $1::bigint`,
+      [admitted[0]]
+    );
+    expect(rows).to.deep.equal([
+      { path: 'claimed', fee: '0.000 HIVE', create_trx_id: 'itest-create', link_trx_id: 'itest-link' }
+    ]);
+
+    // a creation hived refused keeps its DID's hour but not a place under the cap
+    const failed = await take('itest-g2');
+    if (!failed.taken) throw new Error('expected a slot');
+    await markFailed(db, failed.id);
+    expect(await take('itest-g2')).to.deep.include({ taken: false, refusal: 'rate_limited' });
+    // an attempt dropped before any broadcast does not count at all
+    const dropped = await take('itest-g3');
+    if (!dropped.taken) throw new Error('expected a slot');
+    await dropGraduation(db, dropped.id);
+    expect((await take('itest-g3')).taken).to.equal(true);
+    // g1 and g3 now fill the cap
+    const capped = await take('itest-g4');
+    expect(capped).to.deep.include({ taken: false, refusal: 'daily_cap' });
+    if (!capped.taken) expect(capped.retryAfterS).to.be.within(86_399, 86_400);
+  });
+});
+
 describe.skipIf(!url)('root-post queue (integration)', () => {
   let db: Db;
   const GATE = 'itest-gate-q';
@@ -201,6 +256,7 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
       rate: { max: 30, windowMs: 600_000 },
       authorityRate: { max: 10, windowMs: 3_600_000 }
     },
+    ...GRADUATION_OFF,
     logLevel: 'silent'
   };
   let trx = 0;
@@ -395,6 +451,7 @@ describe.skipIf(!url)('pool readiness (integration)', () => {
       rate: { max: 30, windowMs: 600_000 },
       authorityRate: { max: 10, windowMs: 3_600_000 }
     },
+    ...GRADUATION_OFF,
     logLevel: 'silent'
   });
   const seed = async (sql: string, params: unknown[] = []) => {

@@ -4,19 +4,22 @@ import {
   LITE_POSTS_APP,
   LITE_SOCIAL_APP,
   LITE_SOCIAL_METHODS,
+  LINK_METHOD,
   MAINNET_CHAIN_ID,
   UPDATE_AUTHORITY_METHOD,
   type LiteAppIds
 } from '@hiveio/lite-account';
 import { z } from 'zod';
+import { parseUnits } from './chain/amounts';
 import { DEFAULT_LIMITS, type RateLimit } from './rate-limit';
 
 /**
  * Service configuration, read from the environment (LITE_GATEWAY_*). Pool keys come from a
  * JSON file (LITE_GATEWAY_KEYS_FILE, see keys.example.json) or, for a one-account
  * deployment, from LITE_GATEWAY_GATE_ACCOUNT + LITE_GATEWAY_GATE_POSTING_WIF. Only POSTING
- * keys: comment and custom_json are posting-authority operations. The active key needed for
- * graduation (account_create) is a later phase with its own custody.
+ * keys: comment and custom_json are posting-authority operations. The one ACTIVE key is the
+ * graduation creator's (LITE_GATEWAY_CREATOR_*): it creates the graduated accounts and, as an
+ * active account-authority the operator gives it on each pool account, signs the treasury ops.
  */
 const HEX64 = /^[0-9a-fA-F]{64}$/;
 /** custom_json ids: 1..32 chars (HIVE_CUSTOM_OP_ID_MAX_LENGTH); keep them identifier-like. */
@@ -25,6 +28,8 @@ const ACCOUNT = /^[a-z][a-z0-9.-]{2,15}$/;
 
 const boolish = z.enum(['true', 'false', '1', '0']).transform((v) => v === 'true' || v === '1');
 const count = (def: number) => z.coerce.number().int().nonnegative().default(def);
+/** A decimal amount of HIVE or HBD (at most 3 decimals). */
+const amount3 = z.string().regex(/^\d+(\.\d{1,3})?$/, 'expected an amount with at most 3 decimals');
 const rate = (def: string) =>
   z
     .string()
@@ -85,6 +90,29 @@ const envSchema = z.object({
   LITE_GATEWAY_L2_APPS: z.string().optional(),
   LITE_GATEWAY_L2_RATE: rate('30/600'),
   LITE_GATEWAY_AUTHORITY_RATE: rate('10/3600'),
+  /**
+   * Graduation (POST /graduate): the account that creates graduated accounts and its active
+   * key, the eligibility policy, its threshold (default: the chain's median account creation
+   * fee in HBD at the median price, read at use) or allow-list (comma-separated names), the
+   * daily cap on creations, the RC delegated to each new account, and the kill switch.
+   */
+  LITE_GATEWAY_CREATOR_ACCOUNT: z.string().regex(ACCOUNT).optional(),
+  LITE_GATEWAY_CREATOR_ACTIVE_WIF: z.string().min(1).optional(),
+  LITE_GATEWAY_GRADUATION_POLICY: z.enum(['rewards', 'allowlist']).default('rewards'),
+  LITE_GATEWAY_GRADUATION_THRESHOLD_HBD: amount3.optional(),
+  LITE_GATEWAY_GRADUATION_ALLOWLIST: z.string().default(''),
+  LITE_GATEWAY_GRADUATION_DAILY_CAP: count(20),
+  LITE_GATEWAY_GRADUATION_ENABLED: boolish.default('false'),
+  LITE_GATEWAY_GRADUATION_RC_DELEGATION: count(10_000_000_000),
+  /**
+   * The treasury pass keeping the creator funded: its target buffer and low-water mark in
+   * account creation fees, how often it runs (0 = off, which also disables graduation), and
+   * the liquid HIVE each pool account keeps for itself.
+   */
+  LITE_GATEWAY_TREASURY_BUFFER_FEES: count(100),
+  LITE_GATEWAY_TREASURY_LOW_WATER_FEES: count(20),
+  LITE_GATEWAY_TREASURY_INTERVAL_S: count(3600),
+  LITE_GATEWAY_TREASURY_WORKING_BALANCE_HIVE: amount3.default('5'),
   LITE_GATEWAY_LOG_LEVEL: z.string().default('info')
 });
 
@@ -103,6 +131,9 @@ const keysFileSchema = z.object({
 });
 
 export type GateKey = { account: string; postingWif: string; pool: string };
+/** The account that creates graduated accounts; its active key also signs the treasury ops. */
+export type CreatorKey = { account: string; activeWif: string };
+export type GraduationPolicyName = 'rewards' | 'allowlist';
 export type CaptchaProvider = 'none' | 'turnstile';
 
 export type GatewayConfig = {
@@ -125,7 +156,35 @@ export type GatewayConfig = {
   rateLimit: { ip: RateLimit; client: RateLimit };
   rootQueue: RootQueueConfig;
   l2: L2RelayConfig;
+  /** Absent: no creator key configured (graduation and the treasury are off). */
+  creator?: CreatorKey;
+  graduation: GraduationConfig;
+  treasury: TreasuryConfig;
   logLevel: string;
+};
+
+export type GraduationConfig = {
+  /** The operator's kill switch. */
+  enabled: boolean;
+  policy: GraduationPolicyName;
+  /** The rewards policy's threshold in milli-HBD; undefined: the median account creation fee in HBD. */
+  thresholdMilliHbd?: bigint;
+  allowlist: string[];
+  /** Accounts created per sliding 24 h. */
+  dailyCap: number;
+  /** RC delegated by the creator to each new account. */
+  rcDelegation: number;
+};
+
+export type TreasuryConfig = {
+  /** Seconds between passes; 0 = off. */
+  intervalS: number;
+  /** Target creator balance, in account creation fees. */
+  bufferFees: number;
+  /** Below this many fees /health raises `alert`. */
+  lowWaterFees: number;
+  /** Liquid HIVE (milli) a pool account keeps; the pass moves only what is above it. */
+  workingBalanceMilliHive: bigint;
 };
 
 export type L2RelayConfig = {
@@ -173,11 +232,15 @@ function loadGates(env: Env, readFile: (path: string) => string): GateKey[] {
 /**
  * The default relay allow-list: lite_social's lite-signed methods under the deployment's
  * namespace, which the posts app id carries (lite_posts_test -> lite_social_test), and
- * lite_account's update_authority under the deployment's account app id.
+ * lite_account's update_authority and link under the deployment's account app id (a link
+ * whose broadcast failed at graduation is retried through /l2).
  */
 function defaultL2Apps(apps: LiteAppIds): Record<string, string[]> {
   const suffix = apps.posts.startsWith(LITE_POSTS_APP) ? apps.posts.slice(LITE_POSTS_APP.length) : '';
-  return { [`${LITE_SOCIAL_APP}${suffix}`]: [...LITE_SOCIAL_METHODS], [apps.account]: [UPDATE_AUTHORITY_METHOD] };
+  return {
+    [`${LITE_SOCIAL_APP}${suffix}`]: [...LITE_SOCIAL_METHODS],
+    [apps.account]: [UPDATE_AUTHORITY_METHOD, LINK_METHOD]
+  };
 }
 
 function parseRate(value: string): RateLimit {
@@ -204,6 +267,31 @@ function loadL2(e: Env): L2RelayConfig {
     if (!APP_ID.test(app)) throw new Error(`lite-gateway: L2 app id ${app} is not a valid custom_json id`);
   }
   return { apps, rate: parseRate(e.LITE_GATEWAY_L2_RATE), authorityRate: parseRate(e.LITE_GATEWAY_AUTHORITY_RATE) };
+}
+
+function loadCreator(e: Env): CreatorKey | undefined {
+  const account = e.LITE_GATEWAY_CREATOR_ACCOUNT;
+  const activeWif = e.LITE_GATEWAY_CREATOR_ACTIVE_WIF;
+  if (account === undefined && activeWif === undefined) return undefined;
+  if (account === undefined || activeWif === undefined)
+    throw new Error('lite-gateway: set both LITE_GATEWAY_CREATOR_ACCOUNT and LITE_GATEWAY_CREATOR_ACTIVE_WIF');
+  return { account, activeWif };
+}
+
+function loadGraduation(e: Env): GraduationConfig {
+  const allowlist = e.LITE_GATEWAY_GRADUATION_ALLOWLIST.split(',')
+    .map((n) => n.trim())
+    .filter((n) => n !== '');
+  const graduation: GraduationConfig = {
+    enabled: e.LITE_GATEWAY_GRADUATION_ENABLED,
+    policy: e.LITE_GATEWAY_GRADUATION_POLICY,
+    allowlist,
+    dailyCap: e.LITE_GATEWAY_GRADUATION_DAILY_CAP,
+    rcDelegation: e.LITE_GATEWAY_GRADUATION_RC_DELEGATION
+  };
+  if (e.LITE_GATEWAY_GRADUATION_THRESHOLD_HBD !== undefined)
+    graduation.thresholdMilliHbd = parseUnits(e.LITE_GATEWAY_GRADUATION_THRESHOLD_HBD);
+  return graduation;
 }
 
 export function loadConfig(
@@ -253,6 +341,31 @@ export function loadConfig(
       retentionH: e.LITE_GATEWAY_QUEUE_RETENTION_H
     },
     l2: loadL2(e),
+    ...withCreator(loadCreator(e)),
+    graduation: loadGraduation(e),
+    treasury: {
+      intervalS: e.LITE_GATEWAY_TREASURY_INTERVAL_S,
+      bufferFees: e.LITE_GATEWAY_TREASURY_BUFFER_FEES,
+      lowWaterFees: e.LITE_GATEWAY_TREASURY_LOW_WATER_FEES,
+      workingBalanceMilliHive: parseUnits(e.LITE_GATEWAY_TREASURY_WORKING_BALANCE_HIVE)
+    },
     logLevel: e.LITE_GATEWAY_LOG_LEVEL
   };
+}
+
+function withCreator(creator: CreatorKey | undefined): { creator?: CreatorKey } {
+  return creator ? { creator } : {};
+}
+
+/**
+ * Whether POST /graduate may create accounts: the kill switch is on, a creator key is
+ * configured and the treasury pass that keeps the creator funded runs.
+ */
+export function graduationAvailable(cfg: Pick<GatewayConfig, 'creator' | 'graduation' | 'treasury'>): boolean {
+  return cfg.graduation.enabled && cfg.creator !== undefined && cfg.treasury.intervalS > 0;
+}
+
+/** Whether the treasury pass runs: a creator key to sign with and a non-zero interval. */
+export function treasuryEnabled(cfg: Pick<GatewayConfig, 'creator' | 'treasury'>): boolean {
+  return cfg.creator !== undefined && cfg.treasury.intervalS > 0;
 }

@@ -1,6 +1,6 @@
 import type { LiteReplyErrorCode } from '@hiveio/lite-account';
 
-/** Error codes a gateway answers with: the v0 relay codes plus the pool/quota/ownership ones. */
+/** Error codes a gateway answers with: the package's client-facing codes plus the pool/quota/ownership ones. */
 export type GatewayErrorCode =
   | LiteReplyErrorCode
   | 'pool_busy'
@@ -8,8 +8,6 @@ export type GatewayErrorCode =
   | 'banned'
   | 'wrong_gateway'
   | 'not_owner'
-  | 'not_found'
-  | 'name_taken'
   | 'captcha_required'
   | 'captcha_failed'
   | 'edits_disabled';
@@ -40,7 +38,12 @@ const HTTP_STATUS: Record<GatewayErrorCode, number> = {
   method_not_relayed: 403,
   mixed_actors: 400,
   wrong_signer: 400,
-  auth_failed: 403
+  auth_failed: 403,
+  not_eligible: 403,
+  name_invalid: 400,
+  graduation_disabled: 503,
+  daily_cap: 429,
+  creator_balance: 503
 };
 
 export class GatewayError extends Error {

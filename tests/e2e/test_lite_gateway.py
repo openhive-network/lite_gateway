@@ -43,6 +43,21 @@ Scenarios:
                   read); the authority window (AUTHORITY_RATE_MAX) -> rate_limited while erin's
                   social ops are still relayed; an unknown name -> 404.
   sync-status   : the uniform haf_api_node probe follows the lite_posts context.
+  graduation    : without a creator key /graduate is graduation_disabled and the treasury off. A
+                  creator account (claimed credit bought in setup), gate1 with the creator as its
+                  active account-authority, votes on alice's, erin's and carol's bridged posts, then
+                  both nodes restart 70 min ahead so they pay out (lite_posts.reward_totals). With
+                  the threshold at the smallest total: frank (no rewards) is not eligible; invalid,
+                  L1-taken and lite-taken names are refused; alice graduates from the claimed credit
+                  (create_claimed_account, RC delegation, link applied: linked_account), a second
+                  attempt within the hour is rate_limited, erin hits the daily cap (1) and then, cap
+                  raised, graduates paid (account_create: the creator lost exactly the fee); a
+                  creator below one fee is creator_balance; the kill switch off and the treasury
+                  off are graduation_disabled. None of the refusals broadcasts anything.
+  treasury      : a gateway whose creator is below target runs one pass: gate1's rewards are
+                  claimed, its HBD converted, its VESTS powered down, its liquid HIVE above the
+                  working balance moved to the creator (treasury_log, chain, /health.treasury with
+                  alert below the low-water mark); a gateway at target stops the power-down.
 
 Env (set by run_e2e_test.sh):
   LITE_GATEWAY_APP_DIR  the deployed gateway tree (dist/, db/, node_modules/)
@@ -60,6 +75,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from typing import Any
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -90,6 +106,11 @@ SIGN_WINDOW_S = 15
 L2_RATE_MAX = 4
 # per-DID authority edits per window (a separate window)
 AUTHORITY_RATE_MAX = 5
+# graduation: the creator account, the RC it delegates to each new account, and the L2
+# expiration the clients sign with once the chain's clock runs 70 minutes ahead (payouts)
+CREATOR = "creator"
+RC_DELEGATION = 1_000_000_000
+LATE_EXPIRATION_MIN = "100"
 
 
 # --------------------------------------------------------------------------- #
@@ -145,6 +166,41 @@ def http_get(url: str) -> tuple[int, dict]:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
+
+
+JsonDict = dict[str, Any]
+
+
+def hive_api_of(init_node: Any) -> str:
+    url = str(init_node.http_endpoint)
+    if not url.startswith("http"):
+        url = f"http://{url}"
+    return url.replace("0.0.0.0", "127.0.0.1")
+
+
+def rpc(hive_api: str, method: str, params: JsonDict) -> Any:
+    """One hived JSON-RPC call (database_api / rc_api); the `result`."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    req = urllib.request.Request(hive_api, data=body, headers={"content-type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        answer = json.loads(r.read())
+    assert "result" in answer, answer
+    return answer["result"]
+
+
+def l1_account(hive_api: str, name: str) -> JsonDict | None:
+    accounts: list[JsonDict] = rpc(hive_api, "database_api.find_accounts", {"accounts": [name]})["accounts"]
+    return accounts[0] if accounts else None
+
+
+def l1_existing(hive_api: str, name: str) -> JsonDict:
+    account = l1_account(hive_api, name)
+    assert account is not None, f"no L1 account {name}"
+    return account
+
+
+def units(asset: JsonDict) -> int:
+    return int(asset["amount"])
 
 
 class Gateway:
@@ -322,10 +378,7 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
     keys_file.write_text(json.dumps({"accounts": [{"account": GATE, "posting_wif": gate_post.private_key,
                                                    "pool": "default"}]}))
     chain_id = init_node.api.database.get_version().chain_id
-    hive_api = str(init_node.http_endpoint)
-    if not hive_api.startswith("http"):
-        hive_api = f"http://{hive_api}"
-    hive_api = hive_api.replace("0.0.0.0", "127.0.0.1")
+    hive_api = hive_api_of(init_node)
     env = {
         "LITE_GATEWAY_HOST": "127.0.0.1",
         "LITE_GATEWAY_PORT": str(free_port()),
@@ -347,15 +400,18 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
         "LITE_GATEWAY_AUTHORITY_RATE": f"{AUTHORITY_RATE_MAX}/3600",
         "LITE_GATEWAY_LOG_LEVEL": "debug",
     }
-    gw = Gateway(tmp_path, env, tmp_path / "gateway.log")
+    gateways = [Gateway(tmp_path, env, tmp_path / "gateway.log")]
     try:
-        _run(gw, init_node, haf_node, session, tmp_path, chain_id)
+        _run(gateways[0], init_node, haf_node, session, tmp_path, chain_id)
+        _graduation(gateways, env, init_node, haf_node, session, tmp_path)
     except Exception:
-        print("---- gateway log ----")
-        print((tmp_path / "gateway.log").read_text())
+        for gw in gateways:
+            print(f"---- {gw.log_path.name} ----")
+            print(gw.log_path.read_text())
         raise
     finally:
-        gw.stop()
+        for gw in gateways:
+            gw.stop()
 
 
 def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: str) -> None:
@@ -551,7 +607,7 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
 
     # ---- authority edits through /l2: erin enrols a root key, adds devices, signs one out ----
     _, info = gw.client("info")
-    assert info["limits"]["l2"]["apps"][LA] == ["update_authority"], info
+    assert info["limits"]["l2"]["apps"][LA] == ["update_authority", "link"], info
     assert info["limits"]["l2"]["authority_rate"] == {"max": AUTHORITY_RATE_MAX, "window_s": 3600}, info
     erin = tmp_path / "erin.json"
     rc, joined = gw.client("reply", "--identity", str(erin), "--name", "erin", "--parent", "initminer/base",
@@ -627,3 +683,244 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert rc == 0 and social["ok"] is True, social
     assert scalar(session, "SELECT count(*) FROM lite_gateway.l2_relays WHERE did='did:lite:erin' "
                            "AND budget='authority' AND trx_id IS NOT NULL") == AUTHORITY_RATE_MAX
+
+
+# --------------------------------------------------------------------------- #
+# graduation + treasury
+# --------------------------------------------------------------------------- #
+def chain_ops(session: Any, op_name: str, after_block: int) -> list[JsonDict]:
+    """The bodies of the operations of one type after a block, oldest first."""
+    return [json.loads(body)["value"] for body, in session.execute(text(
+        "SELECT o.body::text FROM hive.operations_view o JOIN hafd.operation_types t ON t.id = o.op_type_id "
+        "WHERE t.name = :n AND o.block_num > :b ORDER BY o.id"), {"n": f"hive::protocol::{op_name}", "b": after_block})]
+
+
+def wait_for_pass(gw: Gateway, timeout: float = 60) -> JsonDict:
+    """The gateway's /health once its first treasury pass is recorded."""
+    deadline = time.time() + timeout
+    while True:
+        _, health = http_get(f"{gw.url}/health")
+        if health["treasury"]["last_pass_at"] is not None or time.time() > deadline:
+            return health
+        time.sleep(1)
+
+
+def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, haf_node: Any, session: Any,
+                tmp_path: Path) -> None:
+    gw = gateways[0]
+    hive_api = env["LITE_GATEWAY_HIVE_API"]
+    alice, erin, carol, frank = (tmp_path / f"{n}.json" for n in ("alice", "erin", "carol", "frank"))
+
+    def graduate(gateway: Gateway, identity: Path, name: str, account: str, *extra: str) -> tuple[int, JsonDict]:
+        return gateway.client("graduate", "--identity", str(identity), "--name", name, "--account", account,
+                              "--keys", str(tmp_path / f"{name}-l1-keys.json"),
+                              "--expiration-min", LATE_EXPIRATION_MIN, *extra)
+
+    # ---- without a creator key: graduation and the treasury are off ----
+    rc, off = graduate(gw, alice, "alice", "alice")
+    assert rc == 1 and off["code"] == "graduation_disabled", off
+    _, health = http_get(f"{gw.url}/health")
+    assert health["treasury"]["enabled"] is False and health["graduation"]["enabled"] is False, health
+
+    # ---- the creator, gate1's active account-authority, a fee and a price feed, a claimed credit ----
+    wallet = tt.Wallet(attach_to=init_node)
+    creator_keys = {role: tt.Account(CREATOR, secret=role) for role in ("owner", "active", "memo")}
+    # delegate_rc is a posting operation: the creator's posting authority holds its active key
+    wallet.api.create_account_with_keys("initminer", CREATOR, "{}", creator_keys["owner"].public_key,
+                                        creator_keys["active"].public_key, creator_keys["active"].public_key,
+                                        creator_keys["memo"].public_key)
+    wallet.api.transfer("initminer", CREATOR, tt.Asset.Test(100), "fund")
+    wallet.api.transfer_to_vesting("initminer", CREATOR, tt.Asset.Test(10_000))   # RC to delegate
+    wallet.api.transfer("initminer", GATE, tt.Asset.Test(20), "liquid")             # moved by the treasury
+    wallet.api.import_key(tt.Account(GATE, secret="owner").private_key)
+    wallet.api.import_key(creator_keys["active"].private_key)
+    wallet.api.update_account_auth_account(GATE, "active", CREATOR, 1)
+    fee_asset = rpc(hive_api, "database_api.get_witness_schedule", {})["median_props"]["account_creation_fee"]
+    if units(fee_asset) == 0:
+        # a zero fee leaves nothing to pay or to buffer: make it 3 and wait for the next schedule
+        wallet.api.update_witness("initminer", "http://initminer", tt.Account("initminer").public_key,
+                                  {"account_creation_fee": tt.Asset.Test(3), "maximum_block_size": 65536,
+                                   "hbd_interest_rate": 0})
+        for _ in range(60):
+            init_node.wait_number_of_blocks(1)
+            fee_asset = rpc(hive_api, "database_api.get_witness_schedule", {})["median_props"]["account_creation_fee"]
+            if units(fee_asset) > 0:
+                break
+    fee = units(fee_asset)
+    assert fee > 0, fee_asset
+    feed = rpc(hive_api, "database_api.get_feed_history", {})["current_median_history"]
+    if units(feed["base"]) == 0:
+        wallet.api.publish_feed("initminer", {"base": tt.Asset.Tbd(1), "quote": tt.Asset.Test(1)})
+    wallet.api.claim_account_creation(CREATOR, tt.Asset.Test(fee / 1000))
+    assert int(l1_existing(hive_api, CREATOR)["pending_claimed_accounts"]) == 1
+
+    # ---- carol posts too; a voter votes every bridged post of alice, erin and carol ----
+    rc, joined = gw.client("reply", "--identity", str(carol), "--name", "carol", "--parent", "initminer/base",
+                           "--body", "carol joins")
+    assert rc == 0 and joined["ok"] is True, joined
+    settle(init_node, haf_node)
+    wallet.api.create_account("initminer", "voter", "{}")
+    wallet.api.transfer_to_vesting("initminer", "voter", tt.Asset.Test(1_000_000))
+    voted = session.execute(text(
+        "SELECT l1_author, permlink FROM lite_posts.bridge_posts "
+        "WHERE attester IN ('alice', 'erin', 'carol') AND deleted_block IS NULL")).all()
+    for author, permlink in voted:
+        wallet.api.vote("voter", author, permlink, 100)
+        init_node.wait_number_of_blocks(1)
+    settle(init_node, haf_node)
+
+    # ---- both nodes past the 1-hour cashout window: the next block pays the posts out ----
+    gw.stop()
+    jump = tt.OffsetTimeControl(offset="+70m")
+    init_node.restart(time_control=jump)
+    haf_node.restart(time_control=jump)
+    head = settle(init_node, haf_node)
+    hive_api = hive_api_of(init_node)
+    totals = {a: t for a, t in session.execute(text(
+        "SELECT attester, sum(hbd_total) FROM lite_posts.reward_totals WHERE gateway = :g GROUP BY attester"),
+        {"g": GATE})}
+    assert set(totals) == {"alice", "erin", "carol"} and all(t > 0 for t in totals.values()), totals
+    threshold = min(totals.values())
+
+    base = {
+        **env,
+        "LITE_GATEWAY_HIVE_API": hive_api,
+        "LITE_GATEWAY_MAX_EXPIRATION_MIN": "120",
+        "LITE_GATEWAY_CREATOR_ACCOUNT": CREATOR,
+        "LITE_GATEWAY_CREATOR_ACTIVE_WIF": creator_keys["active"].private_key,
+        "LITE_GATEWAY_GRADUATION_ENABLED": "true",
+        "LITE_GATEWAY_GRADUATION_THRESHOLD_HBD": f"{threshold:.3f}",
+        "LITE_GATEWAY_GRADUATION_RC_DELEGATION": str(RC_DELEGATION),
+        # at target: the pass started with each gateway moves nothing
+        "LITE_GATEWAY_TREASURY_BUFFER_FEES": "1",
+        "LITE_GATEWAY_TREASURY_LOW_WATER_FEES": "0",
+    }
+
+    def start(label: str, **overrides: str) -> Gateway:
+        for running in gateways:
+            running.stop()
+        cfg = {**base, "LITE_GATEWAY_PORT": str(free_port()), **overrides}
+        started = Gateway(tmp_path, cfg, tmp_path / f"gateway-{label}.log")
+        gateways.append(started)
+        started.wait_ready()
+        return started
+
+    def attempts() -> int:
+        return int(scalar(session, "SELECT count(*) FROM lite_gateway.graduations"))
+
+    # ---- the kill switch off, then the treasury off: graduation_disabled ----
+    for label, overrides in (("off", {"LITE_GATEWAY_GRADUATION_ENABLED": "false"}),
+                             ("no-treasury", {"LITE_GATEWAY_TREASURY_INTERVAL_S": "0"})):
+        gw = start(label, **overrides)
+        rc, off = graduate(gw, alice, "alice", "alice")
+        assert rc == 1 and off["code"] == "graduation_disabled", (label, off)
+    _, health = http_get(f"{gw.url}/health")
+    assert health["treasury"]["enabled"] is False, health
+
+    # ---- eligibility and the refusals that cost nothing (daily cap 1) ----
+    gw = start("cap1", LITE_GATEWAY_GRADUATION_DAILY_CAP="1")
+    _, view = gw.client("graduation", "--name", "alice")
+    assert view == {"ok": True, "name": "alice", "eligible": True, "reason": "rewards_reached", "policy": "rewards",
+                    "rewards_hbd": float(totals["alice"]), "threshold_hbd": float(threshold),
+                    "linked_account": None}, view
+    rc, joined = gw.client("reply", "--identity", str(frank), "--name", "frank", "--parent", "initminer/base",
+                           "--body", "frank joins", "--expiration-min", LATE_EXPIRATION_MIN)
+    assert rc == 0 and joined["ok"] is True, joined
+    settle(init_node, haf_node)
+    _, view = gw.client("graduation", "--name", "frank")
+    assert view["eligible"] is False and view["reason"] == "below_threshold" and view["rewards_hbd"] == 0, view
+    rc, unknown = gw.client("graduation", "--name", "nobody-here")
+    assert rc == 1 and unknown["code"] == "not_found", unknown
+    for identity, name, account, code in ((frank, "frank", "frank", "not_eligible"),
+                                          (alice, "alice", "ab", "name_invalid"),
+                                          (alice, "alice", "initminer", "name_taken"),
+                                          (alice, "alice", "erin", "name_taken")):
+        rc, refused = graduate(gw, identity, name, account)
+        assert rc == 1 and refused["code"] == code, (account, refused)
+    assert attempts() == 0
+
+    # ---- alice graduates from the claimed credit ----
+    link_tx = tmp_path / "alice-link.json"
+    rc, done = graduate(gw, alice, "alice", "alice", "--save-tx", str(link_tx))
+    assert rc == 0 and done["path"] == "claimed" and done["account"] == "alice", done
+    assert done["link_trx_id"], done
+    rc, again = graduate(gw, alice, "alice", "alice-two")
+    assert rc == 1 and again["code"] == "rate_limited", again
+    rc, capped = graduate(gw, erin, "erin", "erin")
+    assert rc == 1 and capped["code"] == "daily_cap", capped
+    settle(init_node, haf_node)
+    alice_l1 = l1_existing(hive_api, "alice")
+    keys = json.loads((tmp_path / "alice-l1-keys.json").read_text())
+    for role in ("owner", "active", "posting"):
+        assert alice_l1[role]["key_auths"] == [[keys[role]["publicKey"], 1]], alice_l1
+    assert alice_l1["memo_key"] == keys["memo"]["publicKey"], alice_l1
+    claimed = chain_ops(session, "create_claimed_account_operation", head)
+    assert [(op["creator"], op["new_account_name"]) for op in claimed] == [(CREATOR, "alice")], claimed
+    assert json.loads(claimed[0]["json_metadata"]) == {"lite_graduation": {"did": "did:lite:alice"}}, claimed
+    assert int(l1_existing(hive_api, CREATOR)["pending_claimed_accounts"]) == 0
+    rc_alice = rpc(hive_api, "rc_api.find_rc_accounts", {"accounts": ["alice"]})["rc_accounts"][0]
+    assert int(rc_alice["received_delegated_rc"]) == RC_DELEGATION, rc_alice
+    assert receipt_status(session, LA_SCHEMA, done["link_trx_id"]) == "applied"
+    assert scalar(session, "SELECT account FROM lite_account.linked_account('alice')") == "alice"
+    _, view = gw.client("graduation", "--name", "alice")
+    assert view["eligible"] is False and view["reason"] == "already_linked" and view["linked_account"] == "alice", view
+    _, health = http_get(f"{gw.url}/health")
+    assert health["graduation"] == {"enabled": True, "created": {"claimed": 1, "paid": 0}}, health
+
+    # ---- erin graduates paid (cap raised): the creator pays exactly the fee ----
+    gw = start("paid")
+    before = units(l1_existing(hive_api, CREATOR)["balance"])
+    rc, paid = graduate(gw, erin, "erin", "erin")
+    assert rc == 0 and paid["path"] == "paid" and paid["link_trx_id"], paid
+    settle(init_node, haf_node)
+    assert units(l1_existing(hive_api, CREATOR)["balance"]) == before - fee
+    created = chain_ops(session, "account_create_operation", head)
+    assert [(op["new_account_name"], units(op["fee"])) for op in created] == [("erin", fee)], created
+    assert scalar(session, "SELECT account FROM lite_account.linked_account('erin')") == "erin"
+
+    # ---- a creator below one fee, no credit: creator_balance, nothing broadcast ----
+    spare = units(l1_existing(hive_api, CREATOR)["balance"]) - (fee - 1)
+    wallet = tt.Wallet(attach_to=init_node)
+    wallet.api.import_key(creator_keys["active"].private_key)
+    wallet.api.transfer(CREATOR, "initminer", tt.Asset.Test(spare / 1000), "drain")
+    init_node.wait_number_of_blocks(2)
+    before_attempts = attempts()
+    rc, poor = graduate(gw, carol, "carol", "carol")
+    assert rc == 1 and poor["code"] == "creator_balance", poor
+    assert attempts() == before_attempts and l1_account(hive_api, "carol") is None
+
+    # ---- treasury below target: claim, convert, power down, move the liquid HIVE ----
+    pending = l1_existing(hive_api, GATE)
+    reward_hive, reward_hbd, reward_vests = (units(pending[f"reward_{k}_balance"]) for k in ("hive", "hbd", "vesting"))
+    assert reward_hbd + reward_vests > 0, pending
+    creator_before = units(l1_existing(hive_api, CREATOR)["balance"])
+    gw = start("treasury", LITE_GATEWAY_TREASURY_BUFFER_FEES="1000", LITE_GATEWAY_TREASURY_LOW_WATER_FEES="1000")
+    health = wait_for_pass(gw)
+    log_rows = session.execute(text(
+        "SELECT account, op, amount FROM lite_gateway.treasury_log ORDER BY id")).all()
+    ops = [op for account, op, _ in log_rows if account == GATE]
+    expected = ["claim_reward_balance"] + (["convert"] if reward_hbd > 0 else []) \
+        + (["withdraw_vesting"] if reward_vests > 0 else []) + ["transfer"]
+    assert ops == expected, log_rows
+    moved = units(pending["balance"]) + reward_hive - 5_000
+    assert log_rows[-1][2] == f"{moved / 1000:.3f} HIVE", log_rows
+    treasury = health["treasury"]
+    assert treasury["enabled"] is True and treasury["alert"] is True, treasury
+    assert treasury["hbd_converting"] == reward_hbd / 1000, treasury
+    assert treasury["vests_withdrawing"] >= reward_vests / 1e6 > 0, treasury
+    assert treasury["hive_in_flight"] > 0, treasury
+    settle(init_node, haf_node)
+    after = l1_existing(hive_api, GATE)
+    assert units(after["reward_vesting_balance"]) == 0 and units(after["reward_hbd_balance"]) == 0, after
+    assert units(after["vesting_withdraw_rate"]) > 0, after
+    assert units(l1_existing(hive_api, CREATOR)["balance"]) == creator_before + moved
+    assert [op["account"] for op in chain_ops(session, "claim_reward_balance_operation", head)] == [GATE]
+
+    # ---- at target: the running power-down is stopped ----
+    gw = start("settled")
+    health = wait_for_pass(gw)
+    assert health["treasury"]["alert"] is False, health
+    settle(init_node, haf_node)
+    assert units(l1_existing(hive_api, GATE)["vesting_withdraw_rate"]) == 0
+    assert scalar(session, "SELECT amount FROM lite_gateway.treasury_log ORDER BY id DESC LIMIT 1") \
+        == "0.000000 VESTS"

@@ -21,7 +21,10 @@ import type { GatewayConfig } from '../src/config';
 import type { Db, Queryable } from '../src/db/client';
 import type { PostRow } from '../src/db/posts';
 import type { QueueRow } from '../src/db/root-queue';
+import type { GraduationDeps } from '../src/graduation/create';
 import type { RelayDeps } from '../src/relay/service';
+import { TreasuryMonitor } from '../src/treasury/pass';
+import { GRADUATION_OFF, withGraduation } from './fakes';
 
 /** A database that answers every query with no rows (enough for the routes that do not relay). */
 const emptyDb: Db = {
@@ -54,6 +57,7 @@ const cfg: GatewayConfig = {
     rate: { max: 2, windowMs: 600_000 },
     authorityRate: { max: 10, windowMs: 3_600_000 }
   },
+  ...GRADUATION_OFF,
   logLevel: 'silent'
 };
 
@@ -67,8 +71,8 @@ const stubBroadcaster: Broadcaster = {
   relayL2: async () => 'trx'
 };
 
-function deps(overrides: Partial<RelayDeps> = {}): RelayDeps {
-  return {
+function deps(overrides: Partial<RelayDeps> = {}): GraduationDeps {
+  return withGraduation({
     cfg,
     db: emptyDb,
     captcha: noneCaptcha(),
@@ -76,12 +80,12 @@ function deps(overrides: Partial<RelayDeps> = {}): RelayDeps {
     broadcaster: stubBroadcaster,
     gates: new Map(cfg.gates.map((g) => [g.account, g])),
     ...overrides
-  };
+  });
 }
 
 describe('HTTP surface', () => {
   it('serves the OpenAPI document at / and documents every registered route', async () => {
-    const app = await buildApp(deps(), hivedUp);
+    const app = await buildApp(deps(), hivedUp, new TreasuryMonitor(cfg));
     const res = await app.inject({ method: 'GET', url: '/' });
     expect(res.statusCode).to.equal(200);
     const spec = res.json<{ paths: Record<string, unknown>; servers: { url: string }[] }>();
@@ -100,7 +104,7 @@ describe('HTTP surface', () => {
     await app.close();
   });
   it('answers the v0 info contract and the health routes', async () => {
-    const app = await buildApp(deps(), hivedUp);
+    const app = await buildApp(deps(), hivedUp, new TreasuryMonitor(cfg));
     const info = await app.inject({ method: 'GET', url: '/api/lite-reply' });
     expect(info.json()).to.include({ enabled: true, gate_account: 'gate1', chain_id: MAINNET_CHAIN_ID });
     const health = await app.inject({ method: 'GET', url: '/health' });
@@ -124,7 +128,7 @@ describe('HTTP surface', () => {
     await app.close();
   });
   it('rejects malformed relay bodies, and edits and deletes while the kill switch is off', async () => {
-    const app = await buildApp(deps({ cfg: { ...cfg, enableEdits: false } }), hivedUp);
+    const app = await buildApp(deps({ cfg: { ...cfg, enableEdits: false } }), hivedUp, new TreasuryMonitor(cfg));
     const off = await app.inject({ method: 'GET', url: '/info' });
     expect(off.json<{ features: unknown }>().features).to.deep.equal({
       edits: false,
@@ -201,7 +205,7 @@ function healthDb(pool: { reply: number | null; root: number | null; active?: nu
 
 describe('GET /health', () => {
   const health = async (db: Db, hived: HivedProbe, overrides: Partial<GatewayConfig> = {}) => {
-    const app = await buildApp(deps({ db, cfg: { ...cfg, ...overrides } }), hived);
+    const app = await buildApp(deps({ db, cfg: { ...cfg, ...overrides } }), hived, new TreasuryMonitor(cfg));
     const res = await app.inject({ method: 'GET', url: '/health' });
     await app.close();
     return {
@@ -372,7 +376,7 @@ async function relayApp(post: PostRow | undefined, deleteError?: Error) {
   const db = new FakeGatewayDb();
   if (post) db.posts.set(`${post.l1_author}/${post.permlink}`, post);
   const { broadcaster, calls } = recordingBroadcaster(deleteError);
-  const app = await buildApp(deps({ db, broadcaster }), hivedUp);
+  const app = await buildApp(deps({ db, broadcaster }), hivedUp, new TreasuryMonitor(cfg));
   return { app, db, calls };
 }
 
@@ -629,7 +633,11 @@ function rootRequest(expirationMinutes = 10) {
 
 async function queueApp(rootQueue: Partial<GatewayConfig['rootQueue']> = {}) {
   const db = new FakeQueueDb();
-  const app = await buildApp(deps({ db, cfg: { ...cfg, rootQueue: { ...cfg.rootQueue, ...rootQueue } } }), hivedUp);
+  const app = await buildApp(
+    deps({ db, cfg: { ...cfg, rootQueue: { ...cfg.rootQueue, ...rootQueue } } }),
+    hivedUp,
+    new TreasuryMonitor(cfg)
+  );
   return { app, db };
 }
 

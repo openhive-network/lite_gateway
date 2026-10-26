@@ -3,13 +3,17 @@ import { createCaptcha } from './captcha';
 import { createBroadcaster } from './chain/bridge';
 import { connectChain } from './chain/hive';
 import { createHivedProbe } from './chain/hived-probe';
+import { createL1 } from './chain/l1';
 import { ensureGateRegistered } from './chain/register-gate';
-import { loadConfig, type GateKey } from './config';
+import { graduationAvailable, loadConfig, treasuryEnabled, type GateKey } from './config';
 import { createDb } from './db/client';
 import { syncGateways } from './db/gateways';
+import type { GraduationDeps } from './graduation/create';
+import { GraduationMetrics } from './graduation/metrics';
+import { createGraduationPolicy } from './graduation/policies';
 import { createLogger } from './logger';
 import { startRootQueue } from './relay/queue';
-import type { RelayDeps } from './relay/service';
+import { startTreasury, TreasuryMonitor } from './treasury/pass';
 
 async function main(): Promise<void> {
   const cfg = loadConfig();
@@ -29,19 +33,25 @@ async function main(): Promise<void> {
     }
   }
 
-  const deps: RelayDeps = {
+  const l1 = createL1(chain);
+  const deps: GraduationDeps = {
     cfg,
     db,
     broadcaster: createBroadcaster(chain, cfg.apps),
     captcha: createCaptcha(cfg),
     log,
-    gates
+    gates,
+    l1,
+    policy: createGraduationPolicy({ cfg, db, l1, log }),
+    metrics: new GraduationMetrics()
   };
   const hived = createHivedProbe(cfg.hiveApi);
   hived.status(); // the first probe, so /health has a result before its first request
-  const app = await buildApp(deps, hived);
+  const treasury = new TreasuryMonitor(cfg);
+  const app = await buildApp(deps, hived, treasury);
   await app.listen({ host: cfg.host, port: cfg.port });
   const stopRootQueue = cfg.rootQueue.depth > 0 ? startRootQueue(deps) : () => undefined;
+  const stopTreasury = startTreasury({ cfg, db, l1, log }, treasury);
   log.info(
     {
       host: cfg.host,
@@ -50,7 +60,9 @@ async function main(): Promise<void> {
       apps: cfg.apps,
       gates: cfg.gates.map((g) => g.account),
       captcha: cfg.captcha.provider,
-      rootQueue: cfg.rootQueue
+      rootQueue: cfg.rootQueue,
+      graduation: { available: graduationAvailable(cfg), policy: cfg.graduation.policy, creator: cfg.creator?.account },
+      treasury: { enabled: treasuryEnabled(cfg), intervalS: cfg.treasury.intervalS }
     },
     'lite-gateway listening'
   );
@@ -58,6 +70,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string): Promise<void> => {
     log.info({ signal }, 'shutting down');
     stopRootQueue();
+    stopTreasury();
     await app.close();
     await db.end();
     process.exit(0);

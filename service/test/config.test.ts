@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { loadConfig } from '../src/config';
+import { graduationAvailable, loadConfig, treasuryEnabled } from '../src/config';
 
 const BASE = { LITE_GATEWAY_DB_URL: 'postgresql://lite_gateway_owner@localhost/haf_block_log' };
 
@@ -24,11 +24,11 @@ describe('loadConfig', () => {
     expect(cfg.publicUrl).to.equal('/lite-gateway-api');
     expect(cfg.rootQueue).to.deep.equal({ depth: 50, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 });
   });
-  it('relays lite_social and update_authority under the deployed namespace by default, or the configured allow-list and rates', () => {
+  it('relays lite_social, update_authority and link under the deployed namespace by default, or the configured allow-list and rates', () => {
     const single = { ...BASE, LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster', LITE_GATEWAY_GATE_POSTING_WIF: '5K' };
     const release = loadConfig(single).l2;
     expect(Object.keys(release.apps)).to.deep.equal(['lite_social', 'lite_account']);
-    expect(release.apps.lite_account).to.deep.equal(['update_authority']);
+    expect(release.apps.lite_account).to.deep.equal(['update_authority', 'link']);
     expect(release.apps.lite_social).to.include.members(['follow', 'unfollow', 'reblog', 'subscribe', 'set_profile']);
     expect(release.apps.lite_social).to.not.include('community_set_role');
     expect(release.apps.lite_social).to.not.include('community_mute_post');
@@ -55,6 +55,56 @@ describe('loadConfig', () => {
     expect(() => loadConfig({ ...single, LITE_GATEWAY_L2_APPS: '{"Bad App":["x"]}' })).to.throw(/L2_APPS/);
     expect(() => loadConfig({ ...single, LITE_GATEWAY_L2_RATE: '30 per 10m' })).to.throw(/LITE_GATEWAY_L2_RATE/);
     expect(() => loadConfig({ ...single, LITE_GATEWAY_AUTHORITY_RATE: '10' })).to.throw(/LITE_GATEWAY_AUTHORITY_RATE/);
+  });
+  it('reads graduation and the treasury: off without a creator key or the kill switch, the creator key in pairs', () => {
+    const single = { ...BASE, LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster', LITE_GATEWAY_GATE_POSTING_WIF: '5K' };
+    const defaults = loadConfig(single);
+    expect(defaults.creator).to.equal(undefined);
+    expect(defaults.graduation).to.deep.equal({
+      enabled: false,
+      policy: 'rewards',
+      allowlist: [],
+      dailyCap: 20,
+      rcDelegation: 10_000_000_000
+    });
+    expect(defaults.treasury).to.deep.equal({
+      intervalS: 3600,
+      bufferFees: 100,
+      lowWaterFees: 20,
+      workingBalanceMilliHive: 5000n
+    });
+    expect(graduationAvailable(defaults)).to.equal(false);
+    expect(treasuryEnabled(defaults)).to.equal(false);
+
+    const creator = { LITE_GATEWAY_CREATOR_ACCOUNT: 'lite-creator', LITE_GATEWAY_CREATOR_ACTIVE_WIF: '5J' };
+    const on = loadConfig({
+      ...single,
+      ...creator,
+      LITE_GATEWAY_GRADUATION_ENABLED: 'true',
+      LITE_GATEWAY_GRADUATION_POLICY: 'allowlist',
+      LITE_GATEWAY_GRADUATION_ALLOWLIST: 'alice, bob,,',
+      LITE_GATEWAY_GRADUATION_THRESHOLD_HBD: '1.5',
+      LITE_GATEWAY_TREASURY_WORKING_BALANCE_HIVE: '2.25'
+    });
+    expect(on.creator).to.deep.equal({ account: 'lite-creator', activeWif: '5J' });
+    expect(on.graduation).to.include({ enabled: true, policy: 'allowlist', thresholdMilliHbd: 1500n });
+    expect(on.graduation.allowlist).to.deep.equal(['alice', 'bob']);
+    expect(on.treasury.workingBalanceMilliHive).to.equal(2250n);
+    expect(graduationAvailable(on)).to.equal(true);
+    expect(treasuryEnabled(on)).to.equal(true);
+    // the treasury keeps the creator funded: without it graduation is off too
+    const noTreasury = loadConfig({
+      ...single,
+      ...creator,
+      LITE_GATEWAY_GRADUATION_ENABLED: 'true',
+      LITE_GATEWAY_TREASURY_INTERVAL_S: '0'
+    });
+    expect(graduationAvailable(noTreasury)).to.equal(false);
+    expect(treasuryEnabled(noTreasury)).to.equal(false);
+
+    expect(() => loadConfig({ ...single, LITE_GATEWAY_CREATOR_ACCOUNT: 'lite-creator' })).to.throw(/both/);
+    expect(() => loadConfig({ ...single, LITE_GATEWAY_GRADUATION_THRESHOLD_HBD: '1.2345' })).to.throw(/THRESHOLD_HBD/);
+    expect(() => loadConfig({ ...single, LITE_GATEWAY_GRADUATION_POLICY: 'paid' })).to.throw(/GRADUATION_POLICY/);
   });
   it('reads the root-post queue settings; depth 0 turns the queue off, a zero tick is refused', () => {
     const single = { ...BASE, LITE_GATEWAY_GATE_ACCOUNT: 'test-broadcaster', LITE_GATEWAY_GATE_POSTING_WIF: '5K' };
