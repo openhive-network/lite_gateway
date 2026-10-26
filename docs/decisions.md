@@ -85,6 +85,33 @@ table in the HAF repo lists the remaining open ones.
 - Migration 0003 replaces the never-used 0001 `root_queue` table. Details in
   `docs/architecture.md`, "Root-post queue".
 
+## Graduation and the treasury (2026-10-26)
+
+Settled with the plan's D1–D5 (§6, §5.0a; Eric Frias, 2026-10-25/26):
+
+- **An operator-named creator account** creates graduated accounts: from its claimed-account
+  credit first, `account_create` at the median fee otherwise (since HF20 both give the same
+  account). The gateway never runs `claim_account` itself.
+- **One active key in the service: the creator's.** The operator makes the creator an active
+  account-authority of each pool account, by hand, once; the same key then signs the treasury's
+  active operations on the pool accounts. Pool accounts keep only their posting keys in the
+  keys file. Found in the e2e run: hived no longer lets an active signature satisfy a posting
+  authority, so the two posting operations involved are signed otherwise — the reward claim by
+  the pool account's own posting key, `delegate_rc` by the creator's active key placed in the
+  creator's posting authority (an operator step).
+- **Unattended, approximate recovery of the spend**: a periodic pass claims the pool accounts'
+  rewards, converts the HBD, powers down the VESTS and moves liquid HIVE to the creator toward
+  a buffer of about 100 fees, and stops the pool accounts' power-downs at target. It never
+  blocks a graduation; `/health.treasury.alert` and an operator top-up cover a shortfall.
+  Graduation is off while the treasury is off.
+- **Eligibility is a policy seam** (`service/src/graduation/policy.ts`), chosen by
+  `LITE_GATEWAY_GRADUATION_POLICY`: `rewards` (this deployment's ledger total against a
+  threshold, default one fee in HBD) or `allowlist`. A new policy is a new entry in
+  `graduation/policies.ts`.
+- Proposed defaults, not confirmed: the RC delegation (10 billion), the daily cap (20), one
+  attempt per DID per hour, the 5 HIVE working balance, the `lite_graduation` marker in
+  `json_metadata`.
+
 ## Still open
 
 - Authority lookups against the lite_account app for edits and deletes (lets any current

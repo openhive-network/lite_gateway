@@ -125,3 +125,23 @@ export async function relationReadable(db: Queryable, relation: string): Promise
     return false;
   }
 }
+
+/**
+ * The lite account's total author payouts in HBD (lite_posts.reward_totals, credited to the
+ * attester its gate's marker named) over the given gate accounts, as the decimal text
+ * PostgreSQL returns ("0" when there is none).
+ */
+export async function liteRewardsHbd(db: Queryable, name: string, gates: string[]): Promise<string> {
+  const rows = await db.query<{ total: string }>(
+    `SELECT COALESCE(sum(hbd_total), 0)::text AS total FROM lite_posts.reward_totals
+      WHERE attester = $1 AND gateway = ANY($2::text[])`,
+    [name, gates]
+  );
+  return rows[0]?.total ?? '0';
+}
+
+/** The L1 account the lite account is linked to (lite_account.linked_account), or undefined. */
+export async function liteLinkedAccount(db: Queryable, name: string): Promise<string | undefined> {
+  const rows = await db.query<{ account: string }>(`SELECT account FROM lite_account.linked_account($1)`, [name]);
+  return rows[0]?.account;
+}

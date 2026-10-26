@@ -23,6 +23,9 @@
  *   node dist/client.mjs authority-edit --gateway URL --identity FILE --name NAME
  *                                      --action enroll-root|add-device|renew-device|remove-device --key FILE
  *                                      [--sign-with owner|posting|FILE] [--expires-in-s S] [--label L]
+ *   node dist/client.mjs graduation    --gateway URL --name NAME
+ *   node dist/client.mjs graduate      --gateway URL --identity FILE --name NAME --keys FILE
+ *                                      [--account ACCOUNT] [--key-prefix STM] [--save-tx FILE] [--expiration-min M]
  *
  * A root post whose gate slot is taken is queued by the gateway: `post` then prints the ticket
  * ({ code: 'queued', queue_id, due_at, state, position }) as one JSON line on stderr and waits
@@ -47,6 +50,12 @@
  * identity's owner or posting key or the key in a FILE (--sign-with; default: owner, and the
  * --key itself for remove-device, the sign-out) and relays it through POST /l2.
  *
+ * `graduation` prints GET /names/NAME/graduation. `graduate` signs lite_account `link` { NAME,
+ * --account (default NAME) } with the identity's posting key and POSTs it to /graduate with the
+ * public keys of --keys, a { owner, active, posting, memo } file of { publicKey, wif } pairs
+ * created on first use with --key-prefix (the chain's public-key prefix, STM on mainnet).
+ * --save-tx writes the signed link, which `l2 --tx` relays again when link_trx_id is null.
+ *
  * `health` prints GET /health (also its 503 body) and exits 1 unless `status` is `ok`.
  *
  * Output is one JSON document on stdout; a failed relay call prints the gateway's error
@@ -63,8 +72,11 @@ import {
   enrollRoot,
   getLiteQueueEntry,
   generateKeyPair,
+  graduate as postGraduate,
   l2Expiration,
+  linkOp,
   LiteRelayError,
+  readGraduation,
   postLiteRootPost,
   readAuthority,
   removeDevice,
@@ -414,11 +426,68 @@ async function authorityEdit(gateway: string, opts: Map<string, string>) {
   return postJson(`${gateway}/l2`, { tx: signed, client_id: `cli:${identity.postingPublicKey}` }, l2RelayedSchema);
 }
 
+const accountKeysSchema = z.object({
+  owner: keyFileSchema,
+  active: keyFileSchema,
+  posting: keyFileSchema,
+  memo: keyFileSchema
+});
+
+/** The new L1 account's key pairs: a { owner, active, posting, memo } file, created on first use (mode 0600). */
+function loadAccountKeys(file: string, prefix: string): z.infer<typeof accountKeysSchema> {
+  if (existsSync(file)) return accountKeysSchema.parse(JSON.parse(readFileSync(file, 'utf8')));
+  const pair = () => {
+    const key = generateKeyPair(prefix);
+    return { publicKey: key.publicKey, wif: key.wif };
+  };
+  const keys = { owner: pair(), active: pair(), posting: pair(), memo: pair() };
+  writeFileSync(file, JSON.stringify(keys, null, 2));
+  chmodSync(file, 0o600);
+  return keys;
+}
+
+/** GET /names/NAME/graduation; the gateway's error body (e.g. not_found) on failure. */
+async function graduation(gateway: string, name: string) {
+  try {
+    return await readGraduation(gateway, name);
+  } catch (error) {
+    return relayErrorBody(error);
+  }
+}
+
+/** Sign the identity's link to --account and POST /graduate with the --keys public keys. */
+async function graduateCommand(gateway: string, opts: Map<string, string>) {
+  const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
+  const info = infoSchema.parse(await getJson(`${gateway}/info`));
+  const keys = loadAccountKeys(need(opts, 'keys'), opts.get('key-prefix') ?? 'STM');
+  const account = opts.get('account') ?? identity.name;
+  const tx = signL2Operations(
+    [linkOp(identity.name, account)],
+    identity.postingWif,
+    info.apps.account,
+    l2Expiration(expirationMinutes(opts) ?? 10),
+    info.chain_id
+  );
+  const saveTo = opts.get('save-tx');
+  if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(tx));
+  const publicKeys = {
+    owner: keys.owner.publicKey,
+    active: keys.active.publicKey,
+    posting: keys.posting.publicKey,
+    memo: keys.memo.publicKey
+  };
+  try {
+    return await postGraduate(gateway, { tx, keys: publicKeys });
+  } catch (error) {
+    return relayErrorBody(error);
+  }
+}
+
 async function main(argv: readonly string[]): Promise<number> {
   const { command, opts } = parseArgs(argv);
   if (command === 'help') {
     console.log(
-      'commands: info | availability --name N | health | reply | post | edit | delete | l2 | authority | authority-edit | queue-status | queue-cancel ...  (see source header)'
+      'commands: info | availability --name N | health | reply | post | edit | delete | l2 | authority | authority-edit | graduation | graduate | queue-status | queue-cancel ...  (see source header)'
     );
     return 0;
   }
@@ -453,8 +522,15 @@ async function main(argv: readonly string[]): Promise<number> {
       if (!result.ok && !('code' in result && result.code === 'queued')) exitCode = 1;
       break;
     }
-    case 'authority': {
-      const result = await authority(gateway, need(opts, 'name'));
+    case 'authority':
+    case 'graduation':
+    case 'graduate': {
+      const result =
+        command === 'graduate'
+          ? await graduateCommand(gateway, opts)
+          : command === 'graduation'
+            ? await graduation(gateway, need(opts, 'name'))
+            : await authority(gateway, need(opts, 'name'));
       output = result;
       if (!result.ok) exitCode = 1;
       break;

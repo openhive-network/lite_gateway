@@ -5,6 +5,7 @@ import {
   generateKeyPair,
   l2Expiration,
   l2SignedFields,
+  linkOp,
   MAINNET_CHAIN_ID,
   signL2Operations,
   signL2Transaction,
@@ -20,10 +21,13 @@ import { describe, expect, it } from 'vitest';
 import { buildApp } from '../src/app';
 import { noneCaptcha } from '../src/captcha';
 import type { Broadcaster } from '../src/chain/bridge';
+import type { HivedProbe } from '../src/chain/hived-probe';
 import { loadConfig } from '../src/config';
 import type { Db, Queryable } from '../src/db/client';
 import type { LiteAuthorityMemberRow } from '../src/db/haf';
 import type { RelayDeps } from '../src/relay/service';
+import { TreasuryMonitor } from '../src/treasury/pass';
+import { withGraduation } from './fakes';
 
 const GATE_WIF = generateKeyPair().wif;
 const cfg = loadConfig({
@@ -140,7 +144,8 @@ async function l2App(failWith?: Error) {
     log: pino({ level: 'silent' }),
     gates: new Map(cfg.gates.map((g) => [g.account, g]))
   };
-  const app = await buildApp(deps, { status: () => ({ ok: true, head_block_age_s: 3, stale: false }) });
+  const hived: HivedProbe = { status: () => ({ ok: true, head_block_age_s: 3, stale: false }) };
+  const app = await buildApp(withGraduation(deps), hived, new TreasuryMonitor(cfg));
   return { app, db, broadcasts };
 }
 
@@ -310,7 +315,7 @@ describe('POST /l2', () => {
     const l2 = info.json<{ limits: { l2: { apps: Record<string, string[]>; rate: unknown } } }>().limits.l2;
     expect(Object.keys(l2.apps)).to.deep.equal(['lite_social', 'lite_account']);
     expect(l2.apps.lite_social).to.include('follow');
-    expect(l2.apps.lite_account).to.deep.equal(['update_authority']);
+    expect(l2.apps.lite_account).to.deep.equal(['update_authority', 'link']);
     expect(l2).to.deep.include({
       rate: { max: 3, window_s: 600 },
       authority_rate: { max: 2, window_s: 3600 },
@@ -338,6 +343,19 @@ describe('POST /l2 lite_account.update_authority', () => {
     expect(db.relays.map((r) => [r.did, r.budget, r.methods])).to.deep.equal([
       ['did:lite:alice', 'authority', ['update_authority']]
     ]);
+    await app.close();
+  });
+
+  it('relays a posting-signed link for did:lite:<args.name> (a graduation link retried) in the social window', async () => {
+    const { app, db, broadcasts } = await l2App();
+    db.register(ALICE);
+    const tx = signedBy([linkOp('alice', 'alice')], [ALICE.postingWif]);
+    const res = await post(app, { tx });
+    expect(res.statusCode, res.body).to.equal(202);
+    expect(broadcasts).to.deep.equal([{ gate: 'gate1', app: 'lite_account', json: JSON.stringify(tx) }]);
+    expect(db.relays.map((r) => [r.did, r.budget, r.methods])).to.deep.equal([['did:lite:alice', 'l2', ['link']]]);
+    const byOther = await post(app, { tx: signedBy([linkOp('alice', 'alice')], [generateKeyPair().wif]) });
+    expect(byOther.json()).to.include({ code: 'auth_failed' });
     await app.close();
   });
 

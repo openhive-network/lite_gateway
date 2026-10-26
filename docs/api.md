@@ -52,10 +52,12 @@ the key the edited role's editors allow, and the gateway carries it.
 | POST   | `/edit`                            | re-post with new content + new attestation, same account and permlink               |
 | POST   | `/delete`                          | `delete_comment` + `retract_post`; tombstone blank-edit when L1 refuses the delete  |
 | POST   | `/l2`                              | relay a lite-signed L2 transaction (lite_social, update_authority) as `custom_json` |
+| GET    | `/names/{name}/graduation`         | may the lite account graduate here: policy, rewards, threshold, linked account      |
+| POST   | `/graduate`                        | create the L1 account a lite account graduates to, delegate RC, relay its `link`    |
 | GET    | `/queue/{id}`                      | state of a queued root post                                                         |
 | POST   | `/queue/{id}/post`                 | post a `ready` queued root post (re-signed request, or `{}`)                        |
 | DELETE | `/queue/{id}`                      | cancel a queued root post                                                           |
-| GET    | `/health`                          | database, app schemas, hived, per-pool posting readiness                            |
+| GET    | `/health`                          | database, app schemas, hived, per-pool posting readiness, graduation, treasury      |
 | GET    | `/sync-status`                     | `{ last_block_num, last_block_time }` of the `lite_posts` context                   |
 
 Request and response bodies for `/reply` are byte-compatible with the Denser v0 relay
@@ -76,6 +78,11 @@ New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403)
 `mixed_actors` (400), `wrong_signer` (400), `auth_failed` (403); its per-DID `rate_limited`
 (429) carries `retry_after_s`.
 
+`POST /graduate` only: `not_eligible` (403), `name_invalid` (400), `name_taken` (409),
+`graduation_disabled` (503), `daily_cap` (429 + `retry_after_s`), `creator_balance` (503); one
+attempt per DID per hour (`rate_limited`, 429 + `retry_after_s`). It also answers the
+`POST /l2` codes of its `tx`.
+
 ## Relaying L2 transactions (`POST /l2`)
 
 Body: `{ "tx": <signed L2 transaction>, "client_id"?: "…" }`, the transaction as the L2
@@ -90,16 +97,17 @@ Checked in this order, all before anything is broadcast or counted:
    (`method_not_relayed`). `GET /info` → `limits.l2.apps`. Default
    (`LITE_GATEWAY_L2_APPS` unset): `lite_social` with its lite-signed methods, under the
    deployment's namespace (posts app `lite_posts_test` → `lite_social_test`), and
-   `update_authority` under the deployment's account app id (`LITE_GATEWAY_ACCOUNT_APP`);
+   `update_authority` and `link` under the deployment's account app id (`LITE_GATEWAY_ACCOUNT_APP`);
 3. every operation's actor is the same `did:lite:<name>`: `args.actor`, or for
-   `update_authority` (args `{ name, role, authority }`) `did:lite:<args.name>`
+   `update_authority` (args `{ name, role, authority }`) and `link` (args `{ name, account }`)
+   `did:lite:<args.name>`
    (`wrong_signer` for a `did:hive` actor, `mixed_actors`, `invalid_request` for anything else,
    including an `update_authority` without `args.role`); `expiration` within
    `max_expiration_minutes` (`invalid_request`);
 4. the signatures, recovered over the L2 digest of the transaction as received, satisfy, for
    every operation, one of the authorities allowed to sign it, **current** as the
    `lite_account` app has indexed them: direct key members with weight ≥ threshold
-   (`auth_failed`). A social operation needs the **posting** authority. An `update_authority`
+   (`auth_failed`). A social operation and a `link` need the **posting** authority. An `update_authority`
    needs the edited role's editors (`lite_account.editor_roles_for`): **owner** for `owner`
    and `posting`, the declared editor roles for an app-defined role (`invalid_request` for a
    role lite_account does not know); for `posting` the **posting** authority is accepted too.
@@ -237,6 +245,89 @@ sign_window_s }`; `depth: 0` means this gateway never queues.
 - `LITE_GATEWAY_ENABLE_EDITS` (default `true`) is the operator kill switch: `false` answers
   `edits_disabled` (501) on both routes.
 
+## Graduation (`GET /names/{name}/graduation`, `POST /graduate`)
+
+A lite account that earned enough through this gateway graduates to an L1 account: the
+operator's creator account (`LITE_GATEWAY_CREATOR_ACCOUNT`) creates it with keys the user's
+signer produced, and the lite account's `link` (lite_account) records which account it became.
+
+`GET /names/{name}/graduation` (404 `not_found` for an unknown lite name):
+
+```json
+{
+  "ok": true,
+  "name": "alice",
+  "eligible": false,
+  "reason": "below_threshold",
+  "policy": "rewards",
+  "rewards_hbd": 1.25,
+  "threshold_hbd": 3.0,
+  "linked_account": null
+}
+```
+
+- `policy` is `LITE_GATEWAY_GRADUATION_POLICY`. `rewards`: eligible once `rewards_hbd` — the
+  account's author payouts in `lite_posts.reward_totals` summed over this deployment's pool
+  accounts (every pool) — reaches `threshold_hbd` (`LITE_GATEWAY_GRADUATION_THRESHOLD_HBD`, by
+  default the chain's median `account_creation_fee` in HBD at the median price feed, read at
+  each check); reasons `rewards_reached` / `below_threshold`. `allowlist`: eligible when the name
+  is on `LITE_GATEWAY_GRADUATION_ALLOWLIST`; reasons `allowlisted` / `not_allowlisted`,
+  `threshold_hbd` null.
+- `linked_account` is `lite_account.linked_account(name)`; a linked account is not eligible
+  (`already_linked`).
+
+`POST /graduate`:
+
+```json
+{
+  "tx": {
+    "app": "lite_account",
+    "version": 1,
+    "operations": [{ "method": "link", "args": { "name": "alice", "account": "alice" } }],
+    "expiration": "…",
+    "signatures": ["…"]
+  },
+  "keys": { "owner": "STM…", "active": "STM…", "posting": "STM…", "memo": "STM…" },
+  "memo_key": "STM…"
+}
+```
+
+`tx` is the lite account's `link` (`linkOp(name, account)`), signed by its posting key, under
+this gateway's account app id. `keys` are the new account's public keys in the chain's format;
+the memo key is `memo_key`, else `keys.memo`, else the posting key. In this order, and with
+nothing broadcast before the last check passed:
+
+1. `graduation_disabled` unless `LITE_GATEWAY_GRADUATION_ENABLED`, a creator key and the
+   treasury (`LITE_GATEWAY_TREASURY_INTERVAL_S` > 0) are all configured.
+2. `tx` passes every `POST /l2` check with `link` as the only method (the posting authority of
+   `args.name` signed it; `auth_failed` otherwise).
+3. `not_eligible` when the account is linked already or the policy says no.
+4. `name_invalid` for a name hived would refuse; `name_taken` for an existing L1 account, or
+   for another lite account's name (kept for that account's own graduation).
+5. One attempt per DID per hour (`rate_limited`) and at most `LITE_GATEWAY_GRADUATION_DAILY_CAP`
+   creations per 24 h (`daily_cap`). An attempt refused by the checks above does not count; a
+   creation hived refused counts against the hour, not the cap.
+6. The creator account's `pending_claimed_accounts`: positive → `create_claimed_account`
+   (`path: "claimed"`); else `account_create` at exactly the median fee (`path: "paid"`), or
+   `creator_balance` when its liquid HIVE is below one fee. Both are signed by the creator's
+   active key; `json_metadata` is `{ "lite_graduation": { "did": "did:lite:<name>" } }`. Since
+   HF20 both give the same account (the fee goes to `null`, no initial VESTS).
+7. `delegate_rc` of `LITE_GATEWAY_GRADUATION_RC_DELEGATION` from the creator to the new account
+   (a posting operation: the creator's posting authority must hold its active key).
+8. The `link` goes out exactly as `POST /l2` relays it: one `custom_json` through a gate of the
+   default pool.
+
+```json
+{ "ok": true, "account": "alice", "create_trx_id": "…", "link_trx_id": "…", "path": "claimed" }
+```
+
+`202`. A failed creation answers `broadcast_failed` and broadcasts nothing else. Once the
+account exists the answer is `202` whatever follows: a failed RC delegation is logged, and a
+failed link answers `link_trx_id: null` — the client relays the same `tx` through `POST /l2`
+(which relays `link` for that purpose). Every creation is logged at WARN with the account, path
+and fee, and counted in `/health.graduation.created`. `@hiveio/lite-account`: `linkOp`,
+`readGraduation(gatewayUrl, name)`, `graduate(gatewayUrl, { tx, keys })`.
+
 ## Health and the posting preflight
 
 `GET /health` answers in one round trip from the database and a cached hived probe:
@@ -260,6 +351,18 @@ sign_window_s }`; `depth: 0` means this gateway never queues.
         "queue_wait_s": 815
       }
     }
+  },
+  "graduation": { "enabled": true, "created": { "claimed": 2, "paid": 1 } },
+  "treasury": {
+    "enabled": true,
+    "buffer_fees": 87.4,
+    "target_fees": 100,
+    "low_water": 20,
+    "hive_in_flight": 31.2,
+    "hbd_converting": 4.5,
+    "vests_withdrawing": 41820.5,
+    "last_pass_at": "2026-10-26T12:00:00.000Z",
+    "alert": false
   }
 }
 ```
@@ -277,6 +380,14 @@ sign_window_s }`; `depth: 0` means this gateway never queues.
   is not `ready` while entries wait in the queue (a freed gate goes to the oldest one).
   `root.can_queue` — the root queue would take a new post now (`queue_len` below
   `queue_depth` and the estimated wait `queue_wait_s` within `max_wait_s`).
+- `graduation`: whether `POST /graduate` creates accounts, and the accounts this process
+  created per path.
+- `treasury`: the pass that keeps the creator funded (README, "Graduation"), as of its last run
+  (amounts null before the first). `buffer_fees` is the creator's liquid HIVE in median account
+  creation fees; `hive_in_flight` the HIVE expected from the pool accounts' HBD conversions
+  (`hbd_converting`) and power-downs (`vests_withdrawing`); `alert` is true below `low_water`.
+  `enabled` is false without a creator key or with `LITE_GATEWAY_TREASURY_INTERVAL_S=0`. The
+  treasury does not affect `status`.
 - `status`: `ok` when the database is up, both app relations are readable, hived answered
   and at least one pool has `reply.ready` or `root.can_queue`; `degraded` otherwise (the
   sections say why); `down` with HTTP 503 only when the database is unreachable.
