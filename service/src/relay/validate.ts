@@ -3,6 +3,7 @@ import {
   isValidLiteName,
   JcsError,
   l2Digest,
+  LINK_METHOD,
   LITE_DID_PREFIX,
   LiteRelayValidationError,
   recoverPublicKey,
@@ -134,12 +135,15 @@ export type ValidatedL2 = { did: string; name: string; methods: string[]; signer
 
 type L2Op = L2RelayRequest['tx']['operations'][number];
 
+/** The lite_account methods that name their lite account in `args.name` instead of `args.actor`. */
+const NAMED_ACCOUNT_METHODS = [UPDATE_AUTHORITY_METHOD, LINK_METHOD];
+
 /**
- * The DID an operation acts for: `args.actor`, except for update_authority, which names the
- * edited lite account in `args.name`.
+ * The DID an operation acts for: `args.actor`, except for lite_account's update_authority and
+ * link, which name the lite account in `args.name`.
  */
-function opActor(op: L2Op, authorityOp: boolean): unknown {
-  if (!authorityOp) return op.args.actor;
+function opActor(op: L2Op, namedOp: boolean): unknown {
+  if (!namedOp) return op.args.actor;
   const name = op.args.name;
   return typeof name === 'string' ? `${LITE_DID_PREFIX}${name}` : undefined;
 }
@@ -156,7 +160,7 @@ function l2Actor(actors: unknown[]): { did: string; name: string } {
   ) {
     fail(
       'invalid_request',
-      'every operation needs args.actor = did:lite:<name> (update_authority: args.name = <name>)'
+      'every operation needs args.actor = did:lite:<name> (update_authority, link: args.name = <name>)'
     );
   }
   if (actors.some((a) => a !== first)) fail('mixed_actors', 'every operation must have the same actor');
@@ -207,9 +211,36 @@ export function validateL2Relay(
   const methods = tx.operations.map((op) => op.method);
   const refused = methods.find((m) => !allowed.includes(m));
   if (refused !== undefined) fail('method_not_relayed', `this gateway does not relay ${tx.app}.${refused}`);
-  const isAuthorityOp = (op: L2Op): boolean => tx.app === cfg.apps.account && op.method === UPDATE_AUTHORITY_METHOD;
-  const actor = l2Actor(tx.operations.map((op) => opActor(op, isAuthorityOp(op))));
+  const accountOp = (op: L2Op, methods: string[]): boolean =>
+    tx.app === cfg.apps.account && methods.includes(op.method);
+  const isAuthorityOp = (op: L2Op): boolean => accountOp(op, [UPDATE_AUTHORITY_METHOD]);
+  const actor = l2Actor(tx.operations.map((op) => opActor(op, accountOp(op, NAMED_ACCOUNT_METHODS))));
   const authorityRoles = tx.operations.filter(isAuthorityOp).map(authorityRole);
   checkExpiration(tx.expiration, cfg.maxExpirationMinutes, nowMs);
   return { ...actor, methods, signers: l2Signers(raw, tx.signatures, cfg.chainId), authorityRoles };
+}
+
+/** A graduation's link transaction: its lite actor and signers (as /l2 validates them) and the new L1 account. */
+export type ValidatedLink = ValidatedL2 & { account: string };
+
+/**
+ * POST /graduate's `tx`: exactly one lite_account `link { name, account }` under this
+ * deployment's account app id, then every check of POST /l2 with link as the only relayable
+ * method (whatever limits.l2.apps lists). Whether `account` is a valid, free L1 name is the
+ * caller's check.
+ */
+export function validateGraduationLink(
+  tx: L2RelayRequest['tx'],
+  raw: Record<string, unknown>,
+  cfg: Pick<GatewayConfig, 'chainId' | 'apps' | 'maxExpirationMinutes' | 'l2'>,
+  nowMs = Date.now()
+): ValidatedLink {
+  if (tx.app !== cfg.apps.account) fail('invalid_request', `tx.app must be ${cfg.apps.account}`);
+  const [op] = tx.operations;
+  if (tx.operations.length !== 1 || op?.method !== LINK_METHOD)
+    fail('invalid_request', `tx must carry exactly one ${LINK_METHOD} operation`);
+  const account = op.args.account;
+  if (typeof account !== 'string') fail('invalid_request', `${LINK_METHOD} needs args.account`);
+  const linkOnly = { ...cfg, l2: { ...cfg.l2, apps: { [cfg.apps.account]: [LINK_METHOD] } } };
+  return { ...validateL2Relay(tx, raw, linkOnly, nowMs), account };
 }

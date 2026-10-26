@@ -3,14 +3,23 @@ import type { HivedProbe } from '../chain/hived-probe';
 import { listGateways } from '../db/gateways';
 import { contextHead, LITE_POSTS_CONTEXT, relationReadable } from '../db/haf';
 import { readiness, type PoolReadiness } from '../relay/readiness';
-import type { RelayDeps } from '../relay/service';
+import { graduationAvailable } from '../config';
+import type { GraduationDeps } from '../graduation/create';
+import type { TreasuryMonitor } from '../treasury/pass';
 
-export function registerHealthRoutes(app: FastifyInstance, deps: RelayDeps, hivedProbe: HivedProbe): void {
+export function registerHealthRoutes(
+  app: FastifyInstance,
+  deps: GraduationDeps,
+  hivedProbe: HivedProbe,
+  treasury: TreasuryMonitor
+): void {
   const { db } = deps;
 
   /**
    * `database`, `apps` and `gateways` are what haf_api_node's healthchecks read; `hived` and
-   * `pools` are the posting preflight (docs/api.md, "Health").
+   * `pools` are the posting preflight, `graduation` and `treasury` the account creation and the
+   * creator's funding (docs/api.md, "Health"). A treasury alert is reported; it does not
+   * degrade `status`.
    */
   app.get('/health', async (_request, reply) => {
     const hived = hivedProbe.status();
@@ -38,8 +47,11 @@ export function registerHealthRoutes(app: FastifyInstance, deps: RelayDeps, hive
         }
       : { lite_account: false, lite_posts: false };
     const canPost = Object.values(pools).some((p) => p.reply.ready || p.root.can_queue);
+    const graduation = { enabled: graduationAvailable(deps.cfg), created: deps.metrics.snapshot() };
     const status = !database ? 'down' : apps.lite_account && apps.lite_posts && hived.ok && canPost ? 'ok' : 'degraded';
-    return reply.code(database ? 200 : 503).send({ status, database, apps, gateways, hived, pools });
+    return reply
+      .code(database ? 200 : 503)
+      .send({ status, database, apps, gateways, hived, pools, graduation, treasury: treasury.health() });
   });
 
   /** The uniform HAF-app shape haf_api_node's healthchecks probe; this service follows lite_posts. */

@@ -120,13 +120,19 @@ const relayError = {
         'method_not_relayed',
         'mixed_actors',
         'wrong_signer',
-        'auth_failed'
+        'auth_failed',
+        'not_eligible',
+        'name_invalid',
+        'graduation_disabled',
+        'daily_cap',
+        'creator_balance'
       ]
     },
     message: { type: 'string' },
     retry_after_s: {
       type: 'integer',
-      description: "present with pool_busy (seconds until the account's slot frees) and a per-DID rate_limited of /l2"
+      description:
+        "present with pool_busy (seconds until the account's slot frees), a per-DID rate_limited of /l2 or /graduate, and daily_cap"
     }
   }
 };
@@ -185,6 +191,99 @@ const queueEntry = {
       enum: ['sign_window_elapsed', 'wait_exceeded', 'cancelled'],
       description: 'expired / cancelled'
     }
+  }
+};
+
+const graduationStatus = {
+  type: 'object',
+  required: ['ok', 'name', 'eligible', 'reason', 'policy', 'rewards_hbd', 'threshold_hbd', 'linked_account'],
+  properties: {
+    ok: { type: 'boolean', enum: [true] },
+    name: { type: 'string' },
+    eligible: { type: 'boolean' },
+    reason: {
+      type: 'string',
+      description:
+        'rewards policy: rewards_reached / below_threshold; allowlist policy: allowlisted / not_allowlisted; already_linked once the account graduated'
+    },
+    policy: { type: 'string', enum: ['rewards', 'allowlist'] },
+    rewards_hbd: {
+      type: 'number',
+      description: "the lite account's author payouts (lite_posts.reward_totals) through this gateway's pool accounts"
+    },
+    threshold_hbd: { type: ['number', 'null'], description: 'rewards policy: the amount to reach; allowlist: null' },
+    linked_account: { type: ['string', 'null'], description: 'lite_account.linked_account(name)' }
+  }
+};
+
+const publicKey = { type: 'string', description: "a public key in the chain's format (STM... on mainnet)" };
+
+const graduateRequest = {
+  type: 'object',
+  required: ['tx', 'keys'],
+  properties: {
+    tx: {
+      ...l2Transaction,
+      description:
+        "exactly one lite_account link { name, account } under this gateway's account app id, signed by the lite account's posting key"
+    },
+    keys: {
+      type: 'object',
+      required: ['owner', 'active', 'posting'],
+      properties: { owner: publicKey, active: publicKey, posting: publicKey, memo: publicKey }
+    },
+    memo_key: { ...publicKey, description: 'the memo key (else keys.memo, else keys.posting)' },
+    client_id: { type: 'string', maxLength: 128 }
+  }
+};
+
+const graduated = {
+  type: 'object',
+  required: ['ok', 'account', 'create_trx_id', 'link_trx_id', 'path'],
+  properties: {
+    ok: { type: 'boolean', enum: [true] },
+    account: { type: 'string' },
+    create_trx_id: { type: 'string' },
+    link_trx_id: {
+      type: ['string', 'null'],
+      description: 'null: the link broadcast failed after the account was created; relay the same tx through POST /l2'
+    },
+    path: {
+      type: 'string',
+      enum: ['claimed', 'paid'],
+      description: "claimed: create_claimed_account from the creator's credit; paid: account_create at the median fee"
+    }
+  }
+};
+
+const treasuryHealth = {
+  type: 'object',
+  description:
+    "The treasury pass keeping the creator account funded; amounts as of the last pass (null before the first). buffer_fees = the creator's liquid HIVE in median account creation fees",
+  required: [
+    'enabled',
+    'buffer_fees',
+    'target_fees',
+    'low_water',
+    'hive_in_flight',
+    'hbd_converting',
+    'vests_withdrawing',
+    'last_pass_at',
+    'alert'
+  ],
+  properties: {
+    enabled: { type: 'boolean' },
+    buffer_fees: { type: ['number', 'null'] },
+    target_fees: { type: 'integer' },
+    low_water: { type: 'integer' },
+    hive_in_flight: {
+      type: ['number', 'null'],
+      description: 'HIVE expected from the pool accounts’ conversions and power-downs'
+    },
+    hbd_converting: { type: ['number', 'null'] },
+    vests_withdrawing: { type: ['number', 'null'] },
+    last_pass_at: { type: ['string', 'null'], format: 'date-time' },
+    alert: { type: 'boolean', description: 'buffer_fees below low_water: the operator should top the creator up' }
   }
 };
 
@@ -251,7 +350,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
         'gate accounts that pay the resource credits. Clients build and sign L2 transactions with @hiveio/lite-account.'
     },
     servers: [{ url: publicUrl, description: 'this gateway' }],
-    tags: [{ name: 'info' }, { name: 'relay' }, { name: 'queue' }, { name: 'health' }],
+    tags: [{ name: 'info' }, { name: 'relay' }, { name: 'queue' }, { name: 'graduation' }, { name: 'health' }],
     paths: {
       '/info': {
         get: {
@@ -426,7 +525,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a lite-signed L2 transaction (e.g. lite_social ops)',
           description:
-            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, a current authority of that lite account in lite_account (auth_failed): posting for a social operation; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). Direct key members whose expires is at or before lite_account's head block time do not count. All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate.",
+            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, a current authority of that lite account in lite_account (auth_failed): posting for a social operation and a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). Direct key members whose expires is at or before lite_account's head block time do not count. All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate.",
           requestBody: jsonBody('L2RelayRequest'),
           responses: {
             '202': { description: 'broadcast', content: { 'application/json': { schema: ref('L2Relayed') } } },
@@ -437,6 +536,48 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
             },
             '413': {
               description: 'too_large: more than 16 KiB or 10 operations',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
+        }
+      },
+      '/names/{name}/graduation': {
+        get: {
+          tags: ['graduation'],
+          summary: 'May this lite account graduate to an L1 account here?',
+          description:
+            "The gateway's graduation policy on the lite account (rewards: its author payouts through this deployment's pool accounts against threshold_hbd; allowlist: the operator's list), and the L1 account it is linked to. A linked account is not eligible (already_linked).",
+          parameters: [{ name: 'name', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: {
+            '200': { description: 'ok', content: { 'application/json': { schema: ref('GraduationStatus') } } },
+            '404': {
+              description: 'not_found: no such lite account',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            }
+          }
+        }
+      },
+      '/graduate': {
+        post: {
+          tags: ['graduation'],
+          summary: 'Create the L1 account a lite account graduates to, and relay its link',
+          description:
+            "Validates tx as POST /l2 does (link is the only method; the posting authority of args.name must sign), then checks the policy (not_eligible), the new name (name_invalid; name_taken: an L1 account or another lite account's name), one attempt per DID per hour (rate_limited), the daily cap (daily_cap) and the kill switch (graduation_disabled). The creator account then creates the account with the given keys: create_claimed_account while it holds a claimed-account credit, else account_create at exactly the median fee (creator_balance when it holds less). Then it delegates RC to the new account and the link goes out as POST /l2 would relay it. Nothing is broadcast unless every check passed; a failed creation broadcasts nothing else (broadcast_failed).",
+          requestBody: jsonBody('GraduateRequest'),
+          responses: {
+            '202': { description: 'created', content: { 'application/json': { schema: ref('Graduated') } } },
+            ...errorResponses,
+            '403': {
+              description: 'not_eligible, auth_failed or banned identity',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            },
+            '429': {
+              description: 'rate_limited (one attempt per DID per hour) or daily_cap',
+              content: { 'application/json': { schema: ref('RelayError') } }
+            },
+            '503': {
+              description:
+                'graduation_disabled or creator_balance (below one account creation fee and no claimed credit)',
               content: { 'application/json': { schema: ref('RelayError') } }
             }
           }
@@ -548,6 +689,9 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           }
         },
         L2Relayed: l2Relayed,
+        GraduationStatus: graduationStatus,
+        GraduateRequest: graduateRequest,
+        Graduated: graduated,
         RelayOk: relayOk,
         RelayQueued: relayQueued,
         QueueEntry: queueEntry,
@@ -723,6 +867,19 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
                 error: { type: 'string' }
               }
             },
+            graduation: {
+              type: 'object',
+              required: ['enabled', 'created'],
+              properties: {
+                enabled: { type: 'boolean', description: 'POST /graduate creates accounts' },
+                created: {
+                  type: 'object',
+                  description: 'accounts this process created, per path',
+                  properties: { claimed: { type: 'integer' }, paid: { type: 'integer' } }
+                }
+              }
+            },
+            treasury: treasuryHealth,
             pools: {
               type: 'object',
               description: 'Posting readiness of each configured pool',

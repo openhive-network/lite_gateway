@@ -42,12 +42,15 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
 - **Registration policy**: optional CAPTCHA, and a lite name must be free in both the lite
   registry and L1 accounts (`GET /names/{name}/availability`), so it can be carried over at
   graduation.
+- **Graduates** lite accounts to L1 accounts (`GET /names/{name}/graduation`,
+  `POST /graduate`) and keeps the account that creates them funded from the pool accounts'
+  rewards (see "Graduation" below). Off by default.
 - **Self-registers** each pool account as a gate (`register_gate`) on start.
 - Serves its **OpenAPI** document at `/` for the haf_api_node Swagger UI, plus `/health` and
   the uniform `/sync-status`.
 
-Keys: only the accounts' **posting** keys, from a JSON file (`keys.example.json`). Graduation
-(`account_create`, active key) is a later phase with separate custody.
+Keys: the pool accounts' **posting** keys, from a JSON file (`keys.example.json`), and, for
+graduation only, ONE **active** key: the creator account's (`LITE_GATEWAY_CREATOR_ACTIVE_WIF`).
 
 ## Run it
 
@@ -102,6 +105,47 @@ $C post         ... --no-wait          # print the ticket and exit
 $C queue-status --gateway $GW --id QUEUE_ID
 $C queue-cancel --gateway $GW --id QUEUE_ID
 ```
+
+### Graduation
+
+A lite account whose author payouts through this deployment's pool accounts reach a threshold
+(`LITE_GATEWAY_GRADUATION_POLICY=rewards`; or a fixed list, `allowlist`) can graduate: the
+creator account creates an L1 account with the keys the user's signer produced, delegates RC to
+it, and the gateway relays the lite account's `link` (docs/api.md, "Graduation"). Operator
+setup, once:
+
+1. Pick a creator account (any account; it need not be a pool member) and set
+   `LITE_GATEWAY_CREATOR_ACCOUNT` / `LITE_GATEWAY_CREATOR_ACTIVE_WIF`. Fund it with HIVE (each
+   paid creation costs the median `account_creation_fee`) and give it HP for the RC it
+   delegates. Claimed-account credits (`claim_account`) on it are used first.
+2. **Make the creator an active account-authority of every pool account**, by hand, with each
+   pool account's own active (or owner) key: add the creator to the pool account's active
+   `account_auths` with a weight that alone meets the active threshold (e.g. `account_update2`
+   or a wallet's "authorities" page). This is how the one active key the service holds signs
+   the treasury's `convert`, `withdraw_vesting` and `transfer` on the pool accounts; a pool
+   account without it is skipped by the treasury and named in a warning once per pass. (The
+   reward claim is a posting operation, signed with the pool account's own posting key.)
+3. **Add the creator's active public key to the creator's own posting authority.** `delegate_rc`
+   is a posting operation, and hived no longer accepts an active signature for one; without
+   this step the new accounts are created without the RC delegation (logged at ERROR).
+4. `LITE_GATEWAY_GRADUATION_ENABLED=true`. Graduation stays off without a creator key and with
+   the treasury off (`LITE_GATEWAY_TREASURY_INTERVAL_S=0`).
+
+The **treasury pass** runs every `LITE_GATEWAY_TREASURY_INTERVAL_S` (default 3600 s) and never
+blocks a graduation. Its buffer is the creator's liquid HIVE in median account creation fees.
+Below `LITE_GATEWAY_TREASURY_BUFFER_FEES` (default 100) it, per pool account: claims the pending
+rewards, starts a `convert` of the claimed HBD (3.5 days), powers down the claimed VESTS (added
+to a running power-down; 13 weekly payouts), and transfers the liquid HIVE above
+`LITE_GATEWAY_TREASURY_WORKING_BALANCE_HIVE` (default 5) to the creator. At or above the target
+it stops the pool accounts' running power-downs (`withdraw_vesting 0`) — including one an
+operator started by hand: the pass owns the pool accounts' power-downs. Every operation is
+recorded in `lite_gateway.treasury_log` and logged.
+
+The recovery is approximate and slow (conversions and power-downs take days), so watch
+`/health.treasury`: `buffer_fees`, the amounts in flight, and `alert`, true below
+`LITE_GATEWAY_TREASURY_LOW_WATER_FEES` (default 20), when the pass also logs at ERROR. Topping the
+creator up by hand is the expected answer to an alert. `LITE_GATEWAY_GRADUATION_DAILY_CAP`
+(default 20 per 24 h) bounds the spend; each creation is logged at WARN.
 
 The HAF database must have the `l2_framework`, `lite_account` and `lite_posts` apps
 installed (the service reads their schemas; it never writes them).

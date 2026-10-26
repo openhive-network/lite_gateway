@@ -40,7 +40,7 @@ export async function answer(
  * Parse the body and apply the in-process IP / client_id brake; answers the 400 or 429 itself
  * and returns undefined then.
  */
-function admit<T extends { client_id?: string }>(
+export function admit<T extends { client_id?: string }>(
   deps: RelayDeps,
   limiter: RateLimiter,
   schema: ZodType<T>,

@@ -11,3 +11,4 @@ export * from './lib/reply-flow.js';
 export * from './lib/relay-validate.js';
 export * from './lib/tombstone.js';
 export * from './lib/social.js';
+export * from './lib/graduation.js';
