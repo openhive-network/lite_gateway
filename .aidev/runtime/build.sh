@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build (and with --push, publish) the test runtime image of .aidev/runtime/Dockerfile
-# and print the digest-pinned reference to put in .aidev/project.yaml's
-# `environment.image`. See .aidev/README.md.
+# on the base .aidev/project.yaml follows (`environment.base`) and print the
+# digest-pinned reference to put in its `environment.image`, the seed pin. See
+# .aidev/README.md.
 #
 # The tag is `aidev-<hash>`, the hash of the image inputs (the Dockerfile,
 # `packageManager` from package.json, pnpm-lock.yaml, pnpm-workspace.yaml,
@@ -28,6 +29,8 @@ input_hash() {
     } | sha256sum | cut -c1-16
 }
 TAG="aidev-$(input_hash)"
+
+BASE_IMAGE="$(sed -n 's/^  base: {image: "\([^"]*\)".*/\1/p' .aidev/project.yaml)"
 
 case "${1:-}" in
     --tag) echo "$TAG"; exit 0 ;;
@@ -56,7 +59,8 @@ cp package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc "$context/"
 
 # buildx so it works with any builder (CI's docker-container builder keeps no local
 # image); no provenance, so the pushed digest is a plain image manifest.
-build=(docker buildx build --pull --provenance=false -f .aidev/runtime/Dockerfile -t "$REPOSITORY:$TAG")
+build=(docker buildx build --pull --provenance=false --build-arg "BASE_IMAGE=${BASE_IMAGE:?no environment.base image in .aidev/project.yaml}"
+    -f .aidev/runtime/Dockerfile -t "$REPOSITORY:$TAG")
 if [ "${1:-}" != "--push" ]; then
     "${build[@]}" --load "$context" >&2
     echo "$REPOSITORY:$TAG"

@@ -25,9 +25,15 @@ branches:
   handoff: "master"
 
 # How this project's suites execute (#13892): one kind, stated once.
+# Tool versions are hive/common-ci-configuration's: the suites run in .aidev/runtime/Dockerfile
+# built on its node-test-tools at `develop` (the image CI's node jobs use), which AIDEV
+# follows and rebuilds on when the tag moves. `image` is the seed pin consumers read before
+# a slot is resolved: .aidev/runtime/build.sh's build of the same Dockerfile.
 environment:
   kind: "container"
-  image: "registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests@sha256:ca2d34b4c5a87e0bd4af713165586a4e55eb2708d24491db438951725a330285"
+  image: "registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests@sha256:5db540cba14490e3a671a6e4bc2b650ef8ccc42e69097bc0210d2012e02d1fe1"
+  build: {dockerfile: .aidev/runtime/Dockerfile, context: .}
+  base: {image: "registry.gitlab.syncad.com/hive/common-ci-configuration/node-test-tools:develop", follow: true}
   # Exactly what .aidev/runtime/build.sh's input_hash hashes; keep the two in step.
   # `package.json#packageManager` is the one field the image uses, so script and
   # version edits elsewhere in package.json don't demand an image.

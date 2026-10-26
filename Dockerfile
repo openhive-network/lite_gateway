@@ -3,7 +3,7 @@
 #   serve          run the gateway (default)
 #   install_app    create/upgrade the lite_gateway schema + grants (as haf_admin)
 #   uninstall_app  drop the schema
-FROM node:22-alpine AS build
+FROM node:24-alpine AS build
 RUN corepack enable
 WORKDIR /src
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
@@ -15,7 +15,7 @@ COPY packages/lite-account packages/lite-account
 COPY service service
 RUN pnpm -r build && pnpm --filter @hiveio/lite-gateway --prod deploy --legacy /deploy
 
-FROM node:22-alpine
+FROM node:24-alpine
 RUN apk add --no-cache bash postgresql-client wget
 WORKDIR /app
 COPY --from=build /deploy /app
