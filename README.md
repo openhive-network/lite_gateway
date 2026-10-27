@@ -155,8 +155,13 @@ installed (the service reads their schemas; it never writes them).
 ```bash
 pnpm lint && pnpm typecheck && pnpm test
 LITE_GATEWAY_TEST_DB_URL=postgresql://haf_admin@host/haf_block_log pnpm test   # + schema integration test
-docker build -t lite_gateway .
+docker build --build-arg NODE_VERSION=<NODE_IMAGE_VERSION> -t lite_gateway .
 ```
+
+The image's Node version is hive/common-ci-configuration's `NODE_IMAGE_VERSION`
+(`templates/base.gitlab-ci.yml`), which CI passes as `NODE_VERSION`; the Dockerfile has no
+default, so a local build names it too (as does `scripts/run_e2e_test.sh` when it builds the
+image itself: set `NODE_VERSION`).
 
 ### End to end
 
