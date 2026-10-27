@@ -12,6 +12,7 @@
 #   LITE_ACCOUNT_DIR    (required) lite_account checkout
 #   LITE_POSTS_DIR      (required) lite_posts checkout
 #   LITE_GATEWAY_IMAGE  (default: build this checkout as lite_gateway:e2e) gateway image under test
+#   NODE_VERSION        (required when building) hive/common-ci-configuration's NODE_IMAGE_VERSION
 #   LITE_GATEWAY_DIR    (default: repo root of this script)
 #   KEEP_CONTAINER      (optional) if set, don't remove the container on exit
 #   LITE_ACCOUNT_APP_ID / LITE_POSTS_APP_ID (optional) run in a separate on-chain namespace
@@ -39,7 +40,8 @@ trap cleanup EXIT
 if [ -z "${LITE_GATEWAY_IMAGE:-}" ]; then
   LITE_GATEWAY_IMAGE="lite_gateway:e2e"
   echo "Building $LITE_GATEWAY_IMAGE from $LITE_GATEWAY_DIR ..."
-  docker build -q -t "$LITE_GATEWAY_IMAGE" "$LITE_GATEWAY_DIR" >/dev/null
+  docker build -q --build-arg NODE_VERSION="${NODE_VERSION:?set NODE_VERSION to NODE_IMAGE_VERSION from hive/common-ci-configuration, or LITE_GATEWAY_IMAGE to a built image}" \
+    -t "$LITE_GATEWAY_IMAGE" "$LITE_GATEWAY_DIR" >/dev/null
 fi
 
 echo "Extracting /app from $LITE_GATEWAY_IMAGE ..."
