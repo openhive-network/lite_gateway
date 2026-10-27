@@ -40,7 +40,7 @@ trap cleanup EXIT
 if [ -z "${LITE_GATEWAY_IMAGE:-}" ]; then
   LITE_GATEWAY_IMAGE="lite_gateway:e2e"
   echo "Building $LITE_GATEWAY_IMAGE from $LITE_GATEWAY_DIR ..."
-  docker build -q --build-arg NODE_VERSION="${NODE_VERSION:?set NODE_VERSION to hive/common-ci-configuration's NODE_IMAGE_VERSION, or LITE_GATEWAY_IMAGE to a built image}" \
+  docker build -q --build-arg NODE_VERSION="${NODE_VERSION:?set NODE_VERSION to NODE_IMAGE_VERSION from hive/common-ci-configuration, or LITE_GATEWAY_IMAGE to a built image}" \
     -t "$LITE_GATEWAY_IMAGE" "$LITE_GATEWAY_DIR" >/dev/null
 fi
 
