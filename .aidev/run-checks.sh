@@ -77,7 +77,7 @@ step_static() {
     run_case typecheck pnpm typecheck || status=1
     # The files CI's lint_bash_scripts checks.
     local -a scripts
-    mapfile -t scripts < <(find . -name .git -prune -o -name node_modules -prune -o -type f -name '*.sh' -print | sort)
+    mapfile -t scripts < <(find . -name .git -prune -o -name node_modules -prune -o -path ./npm-common-config -prune -o -type f -name '*.sh' -print | sort)
     run_case shellcheck shellcheck "${scripts[@]}" || status=1
     printf '<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="static" tests="%d" failures="%d">\n%s</testsuite>\n' \
         "$total" "$failed" "$cases" > "$out/static.xml"

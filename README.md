@@ -68,6 +68,24 @@ pnpm --filter @hiveio/lite-gateway start
 `pnpm --filter @hiveio/lite-gateway dev` runs from source with reload. The full variable
 list is in `.env.example` and `service/src/config.ts`.
 
+### Dependency versions
+
+`@hiveio/wax`, `typescript` and `tsx` come from hive/common-ci-configuration's pnpm catalogs
+(`catalog:hiveio-toolset`, `catalog:typescript-toolset`), never from a version in a
+`package.json`. The `npm-common-config` submodule tracks ccc's `develop`; its catalogs live in
+the marked region of `pnpm-workspace.yaml`. To take a ccc catalog bump:
+
+```bash
+git submodule update --init --remote npm-common-config
+python3 npm-common-config/scripts/python/pnpm-catalog-sync.py   # rewrites the marked region
+pnpm install                                                     # refreshes pnpm-lock.yaml
+```
+
+and commit the submodule, `pnpm-workspace.yaml` and `pnpm-lock.yaml` together. CI merges the
+catalogs before every install, so a pipeline already builds against a newer ccc catalog
+(keeping the refreshed lockfile as the `pnpm-lock.catalog-refreshed.yaml` artifact), and
+`pnpm_catalog_check` reports the commit that is still due.
+
 ### Smoke-test a deployment
 
 The bundle also ships a small client (`service/dist/cli/client.mjs`, `node /app/dist/cli/client.mjs`

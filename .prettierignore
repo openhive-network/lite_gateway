@@ -2,6 +2,11 @@ dist
 node_modules
 pnpm-lock.yaml
 coverage
+# hive/common-ci-configuration submodule: formatted by its own project
+npm-common-config
+# its ccc catalog region is written by npm-common-config's pnpm-catalog-sync.py, whose --check
+# compares it byte for byte
+pnpm-workspace.yaml
 
 # AIDEV: its profile/scripts follow aidev's formatting; its suites write reports here
 .aidev
