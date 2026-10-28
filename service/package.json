@@ -14,7 +14,7 @@
   "dependencies": {
     "@fastify/cors": "^11.0.0",
     "@hiveio/lite-account": "workspace:*",
-    "@hiveio/wax": "1.28.6-rc10-stable.260326112051",
+    "@hiveio/wax": "catalog:hiveio-toolset",
     "fastify": "^5.4.0",
     "pg": "^8.16.0",
     "pino": "^9.7.0",
@@ -23,7 +23,7 @@
   "devDependencies": {
     "@types/pg": "^8.15.0",
     "esbuild": "^0.25.0",
-    "tsx": "^4.20.0",
-    "typescript": "^6.0.3"
+    "tsx": "catalog:typescript-toolset",
+    "typescript": "catalog:typescript-toolset"
   }
 }
