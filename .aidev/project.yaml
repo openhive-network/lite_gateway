@@ -31,7 +31,7 @@ branches:
 # a slot is resolved: .aidev/runtime/build.sh's build of the same Dockerfile.
 environment:
   kind: "container"
-  image: "registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests@sha256:00392dffaeb047015b28069a3b3a647c7d042b80ced5f9ed75988c3af07fb0f0"
+  image: "registry.gitlab.syncad.com/hive/lite_gateway/aidev-tests@sha256:cdc9200bf35d5b41e200eab9875fbabb381721daff4524e182e60b67b86513d6"
   build: {dockerfile: .aidev/runtime/Dockerfile, context: .}
   base: {image: "registry.gitlab.syncad.com/hive/common-ci-configuration/node-test-tools:develop", follow: true}
   # Exactly what .aidev/runtime/build.sh's input_hash hashes; keep the two in step.
