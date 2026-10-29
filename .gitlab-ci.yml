@@ -9,6 +9,12 @@ variables:
   GIT_STRATEGY: fetch
   GIT_DEPTH: 0
   GIT_CLONE_PATH: $CI_BUILDS_DIR/fetch/$CI_RUNNER_SHORT_TOKEN/$CI_CONCURRENT_ID/$CI_PROJECT_PATH
+  # npm-common-config is hive/common-ci-configuration at develop: its pnpm-config catalogs
+  # (merged into pnpm-workspace.yaml by its scripts/python/pnpm-catalog-sync.py) pin the
+  # @hiveio and TypeScript packages, so a ccc catalog bump reaches the next pipeline.
+  GIT_SUBMODULE_STRATEGY: recursive
+  GIT_SUBMODULE_UPDATE_FLAGS: --remote
+  CCC_SUBMODULE_DIR: npm-common-config
   # End-to-end test (scripts/run_e2e_test.sh): a testnet HAF image carrying the l2_framework
   # crypto C functions (hive.l2_transaction_digest / l2_pubkey_to_bytea, in HAF develop since
   # haf!1014) + the checkouts of HAF (test-tools harness only) and the three apps the gateway
@@ -64,14 +70,15 @@ default:
 
 .node_job:
   image: ${NODE_TEST_TOOLS_IMAGE}
-  variables:
-    GIT_SUBMODULE_STRATEGY: none
   before_script:
-    - pnpm install --frozen-lockfile
+    - !reference [.pnpm_install_with_catalog_fallback, script]
   cache:
     key: pnpm-store
     paths:
       - .pnpm-store
+  artifacts:
+    paths:
+      - pnpm-lock.catalog-refreshed.yaml
   tags:
     - public-runner-docker
 
@@ -82,6 +89,12 @@ lint:
     - pnpm lint
     - pnpm format
     - pnpm typecheck
+
+pnpm_catalog_check:
+  extends: .pnpm_catalog_check
+  stage: lint
+  tags:
+    - public-runner-docker
 
 # ccc's .haf_app_lint_bash can't be included without HAF's data-preparation templates
 # (haf_app_testing.gitlab-ci.yml extends them), so this runs ccc's shellcheck directly.
@@ -218,6 +231,11 @@ test_e2e_test_namespace:
     DIST_DIR: '${CI_PROJECT_DIR}/packages/lite-account/package-dist'
     NPM_PACKAGE_SCOPE: '@hiveio'
     NPM_PACKAGE_NAME: 'lite-account'
+    # the template merges into SOURCE_DIR's pnpm-workspace.yaml, which only the root has
+    CCC_SUBMODULE_DIR: ''
+  before_script:
+    - python3 "${CI_PROJECT_DIR}/npm-common-config/scripts/python/pnpm-catalog-sync.py" "${CI_PROJECT_DIR}/pnpm-workspace.yaml"
+    - !reference [.npm_based_job_base, before_script]
   tags:
     - public-runner-docker
 
@@ -230,7 +248,7 @@ build_package:
     - lint
     - unit_tests
   before_script:
-    - !reference [.npm_build_template, before_script]
+    - !reference [.lite_account_package, before_script]
     - mkdir -p "${DIST_DIR}" # the pack step redirects into it before pnpm creates it
 
 publish_package:
