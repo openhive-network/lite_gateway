@@ -108,8 +108,9 @@ lint_bash_scripts:
   variables:
     GIT_SUBMODULE_STRATEGY: none
   script:
-    - find . -name .git -type d -prune -o -name node_modules -type d -prune -o -type f -name
-      \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
+    # Fetch-strategy runner dirs can hold another job's npm-common-config submodule checkout.
+    - find . -name .git -type d -prune -o -name node_modules -type d -prune -o -path ./npm-common-config
+      -prune -o -type f -name \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
   artifacts:
     paths:
       - shellcheck-checkstyle-result.xml
