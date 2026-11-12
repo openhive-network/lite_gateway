@@ -30,6 +30,10 @@ variables:
   LITE_ACCOUNT_COMMIT: 'master'
   LITE_POSTS_PROJECT: 'hive/lite_posts'
   LITE_POSTS_COMMIT: 'master'
+  # lite_posts depends on reputation_tracker (context `reptracker_app`), installed before it;
+  # develop, as lite_posts' own CI uses
+  REPUTATION_TRACKER_PROJECT: 'hive/reputation_tracker'
+  REPUTATION_TRACKER_COMMIT: 'develop'
 
 # Tool versions (node, pnpm, shellcheck, Docker) come from hive/common-ci-configuration's
 # images and templates at develop; this file pins none of its own.
@@ -104,8 +108,9 @@ lint_bash_scripts:
   variables:
     GIT_SUBMODULE_STRATEGY: none
   script:
-    - find . -name .git -type d -prune -o -name node_modules -type d -prune -o -type f -name
-      \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
+    # Fetch-strategy runner dirs can hold another job's npm-common-config submodule checkout.
+    - find . -name .git -type d -prune -o -name node_modules -type d -prune -o -path ./npm-common-config
+      -prune -o -type f -name \*.sh -exec shellcheck -f checkstyle {} + | tee shellcheck-checkstyle-result.xml
   artifacts:
     paths:
       - shellcheck-checkstyle-result.xml
@@ -168,13 +173,14 @@ build_image:
   tags:
     - public-runner-docker
 
-# End-to-end: hived + HAF + l2_framework + lite_account + lite_posts + THIS image's gateway,
-# in one testnet HAF container (tests/e2e/test_lite_gateway.py). The gateway registers its
-# gate, a fresh identity replies (register_account + comment + attest_post in one L1 tx),
-# posts again, makes a root post, hits pool_busy, and the apps attest everything.
+# End-to-end: hived + HAF + l2_framework + lite_account + reputation_tracker + lite_posts +
+# THIS image's gateway, in one testnet HAF container (tests/e2e/test_lite_gateway.py). The
+# gateway registers its gate, a fresh identity replies (register_account + comment +
+# attest_post in one L1 tx), posts again, makes a root post, hits pool_busy, and the apps
+# attest everything.
 #
 # Skipped unless HAF_TESTNET_IMAGE is set. All clones use this job's token, so hive/haf and
-# the three app projects must allow this project's CI job token if they are private.
+# the four app projects must allow this project's CI job token if they are private.
 test_e2e:
   extends: .docker_image_builder_job_template
   stage: e2e
@@ -196,11 +202,14 @@ test_e2e:
       "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${LITE_ACCOUNT_PROJECT}.git" lite_account_src
     - git clone --depth 1 --branch "$LITE_POSTS_COMMIT"
       "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${LITE_POSTS_PROJECT}.git" lite_posts_src
+    - git clone --depth 1 --branch "$REPUTATION_TRACKER_COMMIT"
+      "${CI_SERVER_PROTOCOL}://gitlab-ci-token:${CI_JOB_TOKEN}@${CI_SERVER_HOST}:${CI_SERVER_PORT}/${REPUTATION_TRACKER_PROJECT}.git" reputation_tracker_src
     - LITE_GATEWAY_IMAGE="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHORT_SHA"
       HAF_SRC_DIR="$CI_PROJECT_DIR/haf_src"
       L2_FRAMEWORK_DIR="$CI_PROJECT_DIR/l2_framework_src"
       LITE_ACCOUNT_DIR="$CI_PROJECT_DIR/lite_account_src"
       LITE_POSTS_DIR="$CI_PROJECT_DIR/lite_posts_src"
+      REPUTATION_TRACKER_DIR="$CI_PROJECT_DIR/reputation_tracker_src"
       "$CI_PROJECT_DIR/scripts/run_e2e_test.sh"
   artifacts:
     when: always

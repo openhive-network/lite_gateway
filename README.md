@@ -184,7 +184,8 @@ image itself: set `NODE_VERSION`).
 ### End to end
 
 `scripts/run_e2e_test.sh` runs `tests/e2e/test_lite_gateway.py` under the HAF test-tools
-harness inside a testnet HAF container: hived, HAF, the three apps, the gateway schema and the
+harness inside a testnet HAF container: hived, HAF, the three apps (plus reputation_tracker,
+which lite_posts requires and which is installed before it), the gateway schema and the
 gateway itself (taken from a built image and run with the container's Node.js), then the
 client above as the browser. It covers startup `register_gate`, a first reply that registers
 the identity, a second reply, a root post, the root post queue (a re-signed, a cancelled and an
@@ -194,6 +195,7 @@ expired entry), edits, deletes, name availability and `/sync-status`.
 HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:6f476cfd \
 HAF_SRC_DIR=~/src/hive/haf L2_FRAMEWORK_DIR=~/src/hive/l2_framework \
 LITE_ACCOUNT_DIR=~/src/hive/lite_account LITE_POSTS_DIR=~/src/hive/lite_posts \
+REPUTATION_TRACKER_DIR=~/src/hive/reputation_tracker \
 scripts/run_e2e_test.sh            # LITE_GATEWAY_IMAGE=... to test a registry image; KEEP_CONTAINER=1 to debug
 ```
 
