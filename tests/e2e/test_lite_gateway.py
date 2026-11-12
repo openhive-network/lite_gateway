@@ -1,10 +1,11 @@
 """End-to-end test for the lite gateway under the HAF test-tools harness.
 
 Runs inside a testnet HAF container (scripts/run_e2e_test.sh): an init node (hived) and a
-HAF node, the three apps installed (l2_framework `l2`, lite_account, lite_posts), the
-gateway's own schema installed, and the gateway itself running as a child process against
-that hived + that HAF database with ONE gate account in its pool. The client side is the
-bundled `client.mjs` (the same @hiveio/lite-account calls a browser makes).
+HAF node, the four apps installed (l2_framework `l2`, lite_account, reputation_tracker
+`reptracker_app`, lite_posts), the gateway's own schema installed, and the gateway itself
+running as a child process against that hived + that HAF database with ONE gate account in
+its pool. The client side is the bundled `client.mjs` (the same @hiveio/lite-account calls a
+browser makes).
 
 Scenarios:
   startup       : the gateway broadcasts register_gate for its pool account at startup
@@ -61,7 +62,7 @@ Scenarios:
 
 Env (set by run_e2e_test.sh):
   LITE_GATEWAY_APP_DIR  the deployed gateway tree (dist/, db/, node_modules/)
-  L2_FRAMEWORK_DIR, LITE_ACCOUNT_DIR, LITE_POSTS_DIR  app checkouts (installers)
+  L2_FRAMEWORK_DIR, LITE_ACCOUNT_DIR, REPUTATION_TRACKER_DIR, LITE_POSTS_DIR  app checkouts (installers)
   LITE_ACCOUNT_APP_ID, LITE_POSTS_APP_ID  optional custom_json ids (on-chain namespace)
 """
 from __future__ import annotations
@@ -69,6 +70,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -90,7 +92,9 @@ GATEWAY_APP_DIR = Path(os.environ["LITE_GATEWAY_APP_DIR"])
 L2_FRAMEWORK_DIR = Path(os.environ["L2_FRAMEWORK_DIR"])
 LITE_ACCOUNT_DIR = Path(os.environ["LITE_ACCOUNT_DIR"])
 LITE_POSTS_DIR = Path(os.environ["LITE_POSTS_DIR"])
+REPUTATION_TRACKER_DIR = Path(os.environ["REPUTATION_TRACKER_DIR"])
 LA_SCHEMA, LP_SCHEMA = "lite_account", "lite_posts"
+RT_SCHEMA = "reptracker_app"  # reputation_tracker's schema / context (its install default, which lite_posts expects)
 LA = os.getenv("LITE_ACCOUNT_APP_ID", LA_SCHEMA)
 LP = os.getenv("LITE_POSTS_APP_ID", LP_SCHEMA)
 # the gateway's default /l2 allow-list: lite_social under the posts app's namespace
@@ -116,18 +120,44 @@ LATE_EXPIRATION_MIN = "100"
 # --------------------------------------------------------------------------- #
 # HAF apps
 # --------------------------------------------------------------------------- #
+def install_reptracker(url: str) -> None:
+    """Install reputation_tracker from a staged copy of REPUTATION_TRACKER_DIR: its installer
+    reads a version file that generate_version_sql.sh writes from git, which a read-only or
+    .git-less checkout cannot give."""
+    stage = Path(tempfile.mkdtemp()) / "reputation_tracker"
+    shutil.copytree(REPUTATION_TRACKER_DIR, stage, ignore=shutil.ignore_patterns(".git"))
+    version = stage / "scripts" / "set_version_in_sql.pgsql"
+    if not version.exists():
+        version.write_text("TRUNCATE TABLE version; INSERT INTO version(git_hash) VALUES ('e2e');\n")
+    # it creates its schema as reptracker_owner, a HAF application owner: HAF's own database
+    # grants that group CREATE, the harness's per-test database does not
+    subprocess.run(["psql", url, "-v", "ON_ERROR_STOP=on", "-c",
+                    "DO $$ BEGIN EXECUTE format('GRANT CREATE ON DATABASE %I TO hive_applications_owner_group',"
+                    " current_database()); END $$"], check=True)
+    subprocess.run([str(stage / "scripts" / "install_app.sh"), f"--postgres-url={url}"], check=True)
+
+
 def install_apps(url: str) -> None:
-    for d, app_id in ((L2_FRAMEWORK_DIR, None), (LITE_ACCOUNT_DIR, LA), (LITE_POSTS_DIR, LP)):
+    """l2_framework, lite_account, reputation_tracker (which lite_posts requires), then lite_posts."""
+    def install(d: Path, app_id: str | None) -> None:
         args = [str(d / "scripts" / "install_app.sh"), f"--postgres-url={url}"]
         if app_id is not None:
             # the lite apps start at HAF's current head (a deployment on an already-synced
-            # node does the same: no lite op can predate it); the framework syncs from genesis
+            # node does the same: no lite op can predate it); the framework and
+            # reputation_tracker sync from genesis
             args += [f"--app-id={app_id}", "--start-block=head"]
         subprocess.run(args, check=True)
 
+    install(L2_FRAMEWORK_DIR, None)
+    install(LITE_ACCOUNT_DIR, LA)
+    install_reptracker(url)
+    install(LITE_POSTS_DIR, LP)
 
-def _run_loop(url: str, schema: str, head: int) -> None:
+
+def _run_loop(url: str, schema: str, head: int, role: str | None = None) -> None:
     with tempfile.NamedTemporaryFile("w", suffix=".sql", delete=False) as f:
+        if role is not None:
+            f.write(f"SET ROLE {role};\n")
         f.write(f"SET search_path TO {schema}, hive, hafd, public;\n")
         f.write(f"CALL main('{schema}'::hive.context_name, {head});\n")
         path = f.name
@@ -135,12 +165,17 @@ def _run_loop(url: str, schema: str, head: int) -> None:
 
 
 def settle(init_node, haf_node, blocks: int = 3) -> int:
-    """Wait for the broadcast transactions to be in blocks, then drive the three app loops."""
+    """Wait for the broadcast transactions to be in blocks, then drive the four app loops."""
     init_node.wait_number_of_blocks(blocks)
     head = init_node.get_last_block_number()
     haf_node.wait_for_block_with_number(head)
-    for schema in ("l2", LA_SCHEMA, LP_SCHEMA):
-        _run_loop(haf_node.database_url, schema, head)
+    # dependency order; HAF never lets an app run ahead of its dependencies. reputation_tracker
+    # runs as its own role, as its process_blocks.sh does.
+    url = haf_node.database_url
+    _run_loop(url, "l2", head)
+    _run_loop(url, LA_SCHEMA, head)
+    _run_loop(url, RT_SCHEMA, head, role="reptracker_owner")
+    _run_loop(url, LP_SCHEMA, head)
     return head
 
 

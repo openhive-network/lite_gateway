@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run the gateway end-to-end test (tests/e2e/test_lite_gateway.py) under the HAF test-tools
-# harness, inside a testnet HAF container: hived + HAF + the three apps + the gateway itself.
+# harness, inside a testnet HAF container: hived + HAF + the four apps + the gateway itself.
 #
 # The gateway under test is taken from a built image (its /app tree: dist/, db/, node_modules/)
 # and run with the container's Node.js, so the test exercises exactly what ships.
@@ -11,6 +11,7 @@
 #   L2_FRAMEWORK_DIR    (required) l2_framework checkout
 #   LITE_ACCOUNT_DIR    (required) lite_account checkout
 #   LITE_POSTS_DIR      (required) lite_posts checkout
+#   REPUTATION_TRACKER_DIR (required) reputation_tracker checkout (installed before lite_posts)
 #   LITE_GATEWAY_IMAGE  (default: build this checkout as lite_gateway:e2e) gateway image under test
 #   NODE_VERSION        (required when building) hive/common-ci-configuration's NODE_IMAGE_VERSION
 #   LITE_GATEWAY_DIR    (default: repo root of this script)
@@ -25,6 +26,7 @@ LITE_GATEWAY_DIR="${LITE_GATEWAY_DIR:-$(cd "${SCRIPTPATH}/.." && pwd)}"
 : "${L2_FRAMEWORK_DIR:?set L2_FRAMEWORK_DIR to an l2_framework checkout}"
 : "${LITE_ACCOUNT_DIR:?set LITE_ACCOUNT_DIR to a lite_account checkout}"
 : "${LITE_POSTS_DIR:?set LITE_POSTS_DIR to a lite_posts checkout}"
+: "${REPUTATION_TRACKER_DIR:?set REPUTATION_TRACKER_DIR to a reputation_tracker checkout}"
 
 CONTAINER="${CONTAINER_NAME:-lite-gateway-e2e-$$}"
 # under the repo (not /tmp) so it is also reachable by a docker-in-docker daemon in CI
@@ -58,6 +60,7 @@ docker run -d --name "$CONTAINER" \
   -v "${L2_FRAMEWORK_DIR}:/l2_framework:ro" \
   -v "${LITE_ACCOUNT_DIR}:/lite_account:ro" \
   -v "${LITE_POSTS_DIR}:/lite_posts:ro" \
+  -v "${REPUTATION_TRACKER_DIR}:/reputation_tracker:ro" \
   -v "${LITE_GATEWAY_DIR}:/lite_gateway:ro" \
   -v "${APP_EXTRACT}/app:/lite_gateway_app:ro" \
   "$HAF_TESTNET_IMAGE" --skip-hived >/dev/null
@@ -111,6 +114,7 @@ docker exec "$CONTAINER" bash -lc '
   export L2_FRAMEWORK_DIR=/l2_framework
   export LITE_ACCOUNT_DIR=/lite_account
   export LITE_POSTS_DIR=/lite_posts
+  export REPUTATION_TRACKER_DIR=/reputation_tracker
   export LITE_GATEWAY_APP_DIR=/lite_gateway_app
   APPS=/haf_src/tests/integration/system/applications
   cd /haf_src/tests/integration/haf-local-tools
