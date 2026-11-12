@@ -76,6 +76,6 @@ applies the *approved* base's declaration, so a change to it lands on
 ## Not covered by AIDEV
 
 - `test_e2e` / `test_e2e_test_namespace` (HAF testnet + l2_framework + lite_account +
-  lite_posts + the gateway image) — CI only, on the handoff MR.
+  reputation_tracker + lite_posts + the gateway image) — CI only, on the handoff MR.
 - Image build and npm publish of `@hiveio/lite-account` — CI keeps doing both; the
   profile has no `publish:` section.
