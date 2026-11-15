@@ -765,7 +765,9 @@ def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, ha
                                         creator_keys["active"].public_key, creator_keys["active"].public_key,
                                         creator_keys["memo"].public_key)
     wallet.api.transfer("initminer", CREATOR, tt.Asset.Test(100), "fund")
-    wallet.api.transfer_to_vesting("initminer", CREATOR, tt.Asset.Test(10_000))   # RC to delegate
+    # RC to delegate, ~10x RC_DELEGATION: the VESTS (and RC) a vest buys swing by ~30% with the
+    # testnet's early vesting price
+    wallet.api.transfer_to_vesting("initminer", CREATOR, tt.Asset.Test(100_000))
     wallet.api.transfer("initminer", GATE, tt.Asset.Test(20), "liquid")             # moved by the treasury
     wallet.api.import_key(tt.Account(GATE, secret="owner").private_key)
     wallet.api.import_key(creator_keys["active"].private_key)
