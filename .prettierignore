@@ -11,3 +11,5 @@ pnpm-workspace.yaml
 # AIDEV: its profile/scripts follow aidev's formatting; its suites write reports here
 .aidev
 test-results
+# agent runtime's local settings, not project files
+.claude
