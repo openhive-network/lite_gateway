@@ -1,6 +1,8 @@
 dist
 node_modules
 pnpm-lock.yaml
+# ccc's catalog fallback (.pnpm_install_with_catalog_fallback) writes the refreshed lockfile here
+pnpm-lock.catalog-refreshed.yaml
 coverage
 # hive/common-ci-configuration submodule: formatted by its own project
 npm-common-config
