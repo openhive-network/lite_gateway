@@ -67,7 +67,12 @@ one new optional field.
 ## Error codes
 
 v0 codes: `invalid_request`, `content_mismatch`, `bad_signature`, `rate_limited`,
-`permlink_taken`, `broadcast_failed`, `relay_unavailable`.
+`permlink_taken`, `broadcast_failed`, `relay_unavailable` (also, with `retry_after_s`, a post by
+an account registered moments ago that `lite_account` has not indexed yet).
+
+`auth_failed` (403) on every route that relays a lite-signed payload (`/reply`, `/post`,
+`/queue/{id}/post`, `/edit`, `/delete`, `/l2`, `/graduate`): the signatures do not satisfy
+the lite account's authority (see "Authority" below).
 
 New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403),
 `wrong_gateway` (409), `not_owner` (403), `not_found` (404; also an unknown name's authority), `name_taken` (409),
@@ -75,7 +80,7 @@ New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403)
 `queue_resign_required` (409), `queue_expired` (410). `queued` (202) is not an error.
 
 `POST /l2` only: `too_large` (413), `app_not_relayed` (403), `method_not_relayed` (403),
-`mixed_actors` (400), `wrong_signer` (400), `auth_failed` (403); its per-DID `rate_limited`
+`mixed_actors` (400), `wrong_signer` (400); its per-DID `rate_limited`
 (429) carries `retry_after_s`.
 
 `POST /graduate` only: `not_eligible` (403), `name_invalid` (400), `name_taken` (409),
@@ -105,17 +110,15 @@ Checked in this order, all before anything is broadcast or counted:
    including an `update_authority` without `args.role`); `expiration` within
    `max_expiration_minutes` (`invalid_request`);
 4. the signatures, recovered over the L2 digest of the transaction as received, satisfy, for
-   every operation, one of the authorities allowed to sign it, **current** as the
-   `lite_account` app has indexed them: direct key members with weight ≥ threshold
-   (`auth_failed`). A social operation and a `link` need the **posting** authority. An `update_authority`
+   every operation, one of the authorities allowed to sign it (see "Authority" below;
+   `auth_failed`). A social operation and a `link` need the **posting** authority. An `update_authority`
    needs the edited role's editors (`lite_account.editor_roles_for`): **owner** for `owner`
    and `posting`, the declared editor roles for an app-defined role (`invalid_request` for a
    role lite_account does not know); for `posting` the **posting** authority is accepted too.
    The gateway does not interpret the member set: lite_account applies a posting-signed
    posting edit only when it is the signers removing themselves and records any other as an
-   `auth_failed` receipt. A key member whose `expires` is at or before the time of
-   lite_account's head block does not count. An authority met only through account members,
-   or an account registered moments ago and not indexed yet, is refused;
+   `auth_failed` receipt. An account registered moments ago and not indexed yet has no
+   authority, so it is refused;
 5. a ban (`banned`), the client brake (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT`, shared with the
    other relay routes) and the per-DID limit: `LITE_GATEWAY_AUTHORITY_RATE` (default 10 per
    3600 s, `limits.l2.authority_rate`) for a transaction carrying `update_authority`,
@@ -223,12 +226,33 @@ hived allows one root post per author per 5 minutes, so with a small pool root p
 the ticket instead of throwing). `GET /info` → `limits.root_queue: { depth, max_wait_s,
 sign_window_s }`; `depth: 0` means this gateway never queues.
 
+## Authority
+
+Every lite-signed payload the gateway relays is checked, before anything is broadcast or
+counted, against the lite account's authority the way the chain apps check it: the gateway
+calls l2_framework's `l2.resolve_authority(did, role, signer_keys, block)` with the recovered
+keys, at `lite_account`'s head block. The signing key members' weights must reach the
+role's threshold; a key member whose `expires` is at or before that block's time does not
+count; an account member (another lite account, or an L1 account) counts with its weight
+when its own authority of the **same role** is satisfied, at most 4 levels deep. Any
+shortfall is `auth_failed`.
+
+- `/reply`, `/post` (and a queued post when it is posted): the `attest_post` signer must
+  satisfy the attester's **posting** authority. A first post carrying `register_tx` is
+  checked against the posting authority it registers (the registering key signs both).
+- `/edit`, `/delete`: see "Edits and deletes".
+- `/l2`, `/graduate`: the operation's role rules (see "Relaying L2 transactions").
+
 ## Edits and deletes
 
 - The request names the post by `l1_author` + `permlink`; the service must hold that
-  account's key and must have relayed that post for the same lite account.
-- Until the service resolves authority against the `lite_account` app, the edit or delete
-  must be signed by the **same device key** that signed the post's attestation.
+  account's key and must have relayed that post for the same lite account (`not_owner`).
+- A post belongs to the lite account, not to a key: the edit's `attest_tx`, the delete's
+  `retract_tx` and its `tombstone_attest_tx` must each satisfy the lite account's
+  **posting** authority (see "Authority" below), by any of its keys: a device added or rotated
+  in after the post was made can edit and delete it, and the retraction and the tombstone
+  attestation may be signed by different keys. The authority is checked first: a key outside
+  the requesting account's authority is `auth_failed` whoever owns the post.
 - Edits and deletes consume the account's _reply_ interval only (hived throttles new root
   posts, not edits). `lite_posts` treats an edit as a new version, current once the lite
   account attests it (the edit's `attest_tx`).

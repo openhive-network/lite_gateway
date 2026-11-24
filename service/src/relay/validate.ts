@@ -71,7 +71,7 @@ function checkExpiration(expiration: string, maxMinutes: number, nowMs: number):
 
 /**
  * A delete: `retract_post { author, l1_author, permlink }` under the posts app, signed once by
- * the lite account. Returns the signer; the caller compares it with the key that attested the post.
+ * the lite account. Returns the signer; whether it satisfies the authority is the caller's check.
  */
 export function validateRetract(req: RelayDeleteRequest, cfg: Cfg, nowMs = Date.now()): string {
   const tx = req.retract_tx;
@@ -95,18 +95,18 @@ export function validateRetract(req: RelayDeleteRequest, cfg: Cfg, nowMs = Date.
 
 /**
  * A delete's optional tombstone_attest_tx: one attest_post by the attester for this
- * (l1_author, permlink) over the tombstone content, signed by the key that signed retract_tx.
- * Any mismatch is invalid_request: it is an attachment to the delete, not a post of its own.
+ * (l1_author, permlink) over the tombstone content. Returns its signer (undefined without one),
+ * whose authority is the caller's check. Any mismatch is invalid_request: it is an attachment
+ * to the delete, not a post of its own.
  */
 export function validateTombstoneAttest(
   req: RelayDeleteRequest,
   tombstone: CommentContent,
-  retractSigner: string,
   cfg: Cfg,
   nowMs = Date.now()
-): void {
+): string | undefined {
   const tx = req.tombstone_attest_tx;
-  if (!tx) return;
+  if (!tx) return undefined;
   let validated: ValidatedReply;
   try {
     validated = validateLiteReply(
@@ -119,8 +119,7 @@ export function validateTombstoneAttest(
   }
   if (validated.permlink !== req.permlink)
     fail('invalid_request', 'tombstone_attest_tx: attest_post.permlink must equal permlink');
-  if (validated.signer !== retractSigner)
-    fail('invalid_request', 'tombstone_attest_tx must be signed by the key that signed retract_tx');
+  return validated.signer;
 }
 
 /** Caps on a relayed L2 transaction (POST /l2): its JSON text and its operation count. */

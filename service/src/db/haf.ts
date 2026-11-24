@@ -13,34 +13,25 @@ export async function liteNameExists(db: Queryable, name: string): Promise<boole
   return rows.length > 0;
 }
 
-/** A lite account's current authority of one role: its threshold and its direct key members. */
-export type LiteAuthority = { threshold: number; keys: { publicKey: Uint8Array; weight: number }[] };
-
 /**
- * The lite account's current (`valid_to IS NULL`) authority for `role` as the lite_account app
- * has indexed it, or undefined when the account or role is unknown. Key members whose
- * `expires` is at or before the time of lite_account's head block are left out (they no
- * longer count on chain). Account members (delegation to another DID) are not read.
+ * Whether `signerKeys` (33-byte compressed public keys) satisfy `did`'s `role` authority as
+ * the chain apps decide it: l2_framework's l2.resolve_authority as of lite_account's head
+ * block -- weighted thresholds, key members whose `expires` has passed left out, account
+ * members resolved at the same role through their own account type's resolver (depth 4).
+ * False for an unknown account or role, and when lite_account has no context.
  */
-export async function liteAuthority(db: Queryable, name: string, role: string): Promise<LiteAuthority | undefined> {
-  const thresholds = await db.query<{ weight_threshold: number }>(
-    `SELECT weight_threshold FROM lite_account.lite_authority_threshold
-      WHERE name = $1 AND role = $2 AND valid_to IS NULL`,
-    [name, role]
+export async function authoritySatisfied(
+  db: Queryable,
+  did: string,
+  role: string,
+  signerKeys: Uint8Array[]
+): Promise<boolean> {
+  const rows = await db.query<{ satisfied: boolean | null }>(
+    `SELECT l2.resolve_authority($1, $2, $3::bytea[], c.current_block_num) AS satisfied
+       FROM hafd.contexts c WHERE c.name = $4`,
+    [did, role, signerKeys.map((k) => Buffer.from(k)), LITE_ACCOUNT_CONTEXT]
   );
-  const threshold = thresholds[0]?.weight_threshold;
-  if (threshold === undefined) return undefined;
-  const keys = await db.query<{ public_key: Uint8Array; weight: number }>(
-    `WITH head AS (
-       SELECT b.created_at AS t
-         FROM hafd.contexts c JOIN hive.blocks_view b ON b.num = c.current_block_num
-        WHERE c.name = $3)
-     SELECT public_key, weight FROM lite_account.lite_authority_key
-      WHERE name = $1 AND role = $2 AND member_type = 'secp256k1' AND valid_to IS NULL
-        AND (expires IS NULL OR expires > (SELECT t FROM head))`,
-    [name, role, LITE_ACCOUNT_CONTEXT]
-  );
-  return { threshold, keys: keys.map((k) => ({ publicKey: k.public_key, weight: k.weight })) };
+  return rows[0]?.satisfied === true;
 }
 
 /**

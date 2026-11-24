@@ -73,20 +73,18 @@ describe('validateTombstoneAttest', () => {
     retract_tx: retract('brave-otter', 'gate1', 're-alice-abc', key.wif)
   };
   const hash = contentHash(tombstone, MAINNET_CHAIN_ID);
-  const check = (tx: ReturnType<typeof attest> | undefined, signer = key.publicKey) =>
-    validateTombstoneAttest({ ...base, tombstone_attest_tx: tx }, tombstone, signer, cfg, NOW);
+  const check = (tx: ReturnType<typeof attest> | undefined) =>
+    validateTombstoneAttest({ ...base, tombstone_attest_tx: tx }, tombstone, cfg, NOW);
 
-  it('accepts an attestation of the tombstone by the retracting key, and its absence', () => {
-    expect(() => check(attest('re-alice-abc', hash))).not.to.throw();
-    expect(() => check(undefined)).not.to.throw();
+  it('returns the signer of an attestation of the tombstone, any key, and undefined without one', () => {
+    expect(check(attest('re-alice-abc', hash))).to.equal(key.publicKey);
+    const otherKey = generateKeyPair();
+    expect(check(attest('re-alice-abc', hash, otherKey.wif))).to.equal(otherKey.publicKey);
+    expect(check(undefined)).to.equal(undefined);
   });
-  it('answers invalid_request for other content, another post or another key', () => {
+  it('answers invalid_request for other content or another post', () => {
     const otherContent = contentHash({ ...tombstone, body: 'not the tombstone' }, MAINNET_CHAIN_ID);
-    for (const tx of [
-      attest('re-alice-abc', otherContent),
-      attest('re-alice-other', hash),
-      attest('re-alice-abc', hash, generateKeyPair().wif)
-    ]) {
+    for (const tx of [attest('re-alice-abc', otherContent), attest('re-alice-other', hash)]) {
       expect(() => check(tx))
         .to.throw(GatewayError)
         .with.property('code', 'invalid_request');

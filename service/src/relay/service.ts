@@ -11,6 +11,7 @@ import { findPost, markDeleted, markEdited, recordPost, type DeleteMode, type Po
 import { fail, GatewayError, shortErrorMessage } from '../errors';
 import type { Logger } from '../logger';
 import type { RelayDeleteRequest, RelayEditRequest, RelayNewRequest } from '../schema';
+import { requireAuthority } from './authority';
 import { signedGateAccount, validateEdit, validateNew, validateRetract, validateTombstoneAttest } from './validate';
 
 export type RelayDeps = {
@@ -68,20 +69,30 @@ export async function requireNotBanned(deps: RelayDeps, did: string): Promise<Id
   return identity;
 }
 
+/** hived's block interval: how long until lite_account indexes a registration just broadcast. */
+const BLOCK_INTERVAL_S = 3;
+
 /**
  * Registration policy for a first post: name availability in BOTH namespaces -- the lite
  * registry and L1 accounts -- so a lite name can later be carried over at graduation. Without
- * register_tx the account must already exist (as seen by the lite_account app, or relayed by
- * us moments ago and not yet indexed).
+ * register_tx the account must already be indexed by the lite_account app (`indexed`): an
+ * account relayed by us moments ago has no authority to check yet, so relay_unavailable asks
+ * the client to retry once it is indexed.
  */
-async function checkRegistration(deps: RelayDeps, req: RelayNewRequest, identity: IdentityState): Promise<void> {
+async function checkRegistration(
+  deps: RelayDeps,
+  req: RelayNewRequest,
+  identity: IdentityState,
+  indexed: boolean
+): Promise<void> {
   const name = req.attester;
   if (req.register_tx) {
-    if (identity.registered || (await liteNameExists(deps.db, name)))
-      fail('name_taken', `lite name ${name} is already registered`);
+    if (identity.registered || indexed) fail('name_taken', `lite name ${name} is already registered`);
     if (await l1AccountExists(deps.db, name)) fail('name_taken', `${name} is an existing Hive account`);
-  } else if (!identity.registered && !(await liteNameExists(deps.db, name))) {
-    fail('not_found', `lite account ${name} is not registered; include register_tx on the first post`);
+  } else if (!indexed) {
+    if (!identity.registered)
+      fail('not_found', `lite account ${name} is not registered; include register_tx on the first post`);
+    fail('relay_unavailable', `lite_account has not indexed ${name} yet`, BLOCK_INTERVAL_S);
   }
 }
 
@@ -97,8 +108,10 @@ export type AdmittedNew = { gate: GateKey; kind: PostKind; did: string; permlink
 
 /**
  * The checks of a new root post or reply before quota and slot: the gate it is bound to,
- * the root/reply shape, the package's validation, ban and registration policy. The CAPTCHA
- * (requireCaptcha) is separate: a queued post passed it when it was queued.
+ * the root/reply shape, the package's validation, the attestation signer's authority (an
+ * existing account's posting authority; a first post's register_tx is the authority the
+ * package already checked), ban and registration policy. The CAPTCHA (requireCaptcha) is
+ * separate: a queued post passed it when it was queued.
  */
 export async function admitNew(deps: RelayDeps, req: RelayNewRequest, kind: PostKind): Promise<AdmittedNew> {
   const gate = gateFor(deps, signedGateAccount(req.attest_tx));
@@ -107,8 +120,10 @@ export async function admitNew(deps: RelayDeps, req: RelayNewRequest, kind: Post
   if (kind === 'reply' && req.comment.parent_author === '') fail('invalid_request', 'a reply names its parent_author');
   const validated = validateNew(req, gate.account, deps.cfg);
   const did = liteDid(req.attester);
+  const indexed = await liteNameExists(deps.db, req.attester);
+  if (indexed && !req.register_tx) await requireAuthority(deps, did, [validated.signer], ['posting']);
   const identity = await requireNotBanned(deps, did);
-  await checkRegistration(deps, req, identity);
+  await checkRegistration(deps, req, identity, indexed);
   return { gate, kind, did, permlink: validated.permlink, signer: validated.signer };
 }
 
@@ -211,17 +226,17 @@ async function ownedPost(deps: RelayDeps, did: string, l1Author: string, permlin
 /**
  * An edit: the gate re-posts the comment with the new content and the lite account's new
  * attestation; lite_posts treats it as a new version that is current once attested.
- * LITE_GATEWAY_ENABLE_EDITS=false turns edits and deletes off. Until authority lookups against
- * the lite_account app exist here, the edit must be signed by the key that attested the post.
+ * LITE_GATEWAY_ENABLE_EDITS=false turns edits and deletes off. The attestation must satisfy
+ * the requesting lite account's posting authority (auth_failed) before its ownership of the
+ * post is checked (not_owner); the key that attested the post does not matter.
  */
 export async function relayEdit(deps: RelayDeps, req: RelayEditRequest, _ip: string): Promise<RelayOk> {
   if (!deps.cfg.enableEdits) fail('edits_disabled', 'edits are disabled on this gateway');
   const gate = gateFor(deps, req.l1_author);
   const did = liteDid(req.attester);
-  const post = await ownedPost(deps, did, gate.account, req.permlink);
   const validated = validateEdit(req, deps.cfg);
-  if (validated.signer !== post.attest_signer)
-    fail('bad_signature', 'an edit must be signed by the key that attested the post');
+  await requireAuthority(deps, did, [validated.signer], ['posting']);
+  const post = await ownedPost(deps, did, gate.account, req.permlink);
   if (post.kind === 'root' && req.comment.parent_author !== '')
     fail('invalid_request', 'a root post has an empty parent_author');
   await requireNotBanned(deps, did);
@@ -290,18 +305,21 @@ async function deleteOrTombstone(
  * refuses the delete, ONE fallback transaction re-posts the comment as the tombstone content
  * with the same retract_post and, if the client sent it, its attestation of the tombstone
  * (without it the tombstone is gate content the lite account never attested). Posts relayed
- * before the gateway recorded parents cannot be tombstoned; their refusal is surfaced.
+ * before the gateway recorded parents cannot be tombstoned; their refusal is surfaced. The
+ * retraction and the tombstone attestation must each satisfy the lite account's posting
+ * authority, by any of its keys.
  */
 export async function relayDelete(deps: RelayDeps, req: RelayDeleteRequest, _ip: string): Promise<RelayDeleted> {
   if (!deps.cfg.enableEdits) fail('edits_disabled', 'deletes are disabled on this gateway');
   const gate = gateFor(deps, req.l1_author);
   const did = liteDid(req.attester);
-  const post = await ownedPost(deps, did, gate.account, req.permlink);
   const signer = validateRetract(req, deps.cfg);
-  if (signer !== post.attest_signer) fail('bad_signature', 'a delete must be signed by the key that attested the post');
+  await requireAuthority(deps, did, [signer], ['posting']);
+  const post = await ownedPost(deps, did, gate.account, req.permlink);
   // Without a recorded parent there is no tombstone, so tombstone_attest_tx goes unused.
   const tombstone = tombstoneFor(post);
-  if (tombstone) validateTombstoneAttest(req, tombstone, signer, deps.cfg);
+  const tombstoneSigner = tombstone ? validateTombstoneAttest(req, tombstone, deps.cfg) : undefined;
+  if (tombstoneSigner) await requireAuthority(deps, did, [tombstoneSigner], ['posting']);
   await requireNotBanned(deps, did);
 
   // One reply slot covers the whole delete: a refused delete_comment never reached a block.

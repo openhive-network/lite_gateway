@@ -43,6 +43,15 @@ Scenarios:
                   refuses its signature; the long one signs itself out (applied, gone from the
                   read); the authority window (AUTHORITY_RATE_MAX) -> rate_limited while erin's
                   social ops are still relayed; an unknown name -> 404.
+  post authority: posts, edits and deletes are checked against the lite account's authority
+                  (l2.resolve_authority), not the key that attested the post. grace's second reply
+                  before lite_account indexed her -> relay_unavailable; a reply and a root post
+                  signed by a key outside her authority -> auth_failed, no comment on chain, no
+                  quota taken; editing alice's post -> not_owner with grace's key, auth_failed with
+                  a key in nobody's authority; a phone key added after her posts edits one and
+                  retracts the other, its tombstone attested by the original key (two keys); henry
+                  lists did:lite:grace as a posting account member, and grace's key relays henry's
+                  /l2 follow, a new reply (attested as did:lite:henry on chain) and an edit.
   sync-status   : the uniform haf_api_node probe follows the lite_posts context.
   graduation    : without a creator key /graduate is graduation_disabled and the treasury off. A
                   creator account (claimed credit bought in setup), gate1 with the creator as its
@@ -371,6 +380,14 @@ def key_of(path: Path) -> str:
 def members(authority: dict, role: str) -> dict[str, dict]:
     """The role's key members by public key."""
     return {m["value"]: m for m in authority["roles"][role]["members"] if "value" in m}
+
+
+def posting_key_file(identity: Path, tmp_path: Path) -> Path:
+    """The identity's own posting key as a { publicKey, wif } key file (for --sign-with)."""
+    keys = json.loads(identity.read_text())
+    path = tmp_path / f"{identity.stem}-posting-key.json"
+    path.write_text(json.dumps({"publicKey": keys["postingPublicKey"], "wif": keys["postingWif"]}))
+    return path
 
 
 def attested_did(session, l1_author: str, permlink: str):
@@ -718,6 +735,102 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert rc == 0 and social["ok"] is True, social
     assert scalar(session, "SELECT count(*) FROM lite_gateway.l2_relays WHERE did='did:lite:erin' "
                            "AND budget='authority' AND trx_id IS NOT NULL") == AUTHORITY_RATE_MAX
+
+    _post_authority(gw, init_node, haf_node, session, tmp_path)
+
+
+def _post_authority(gw: Gateway, init_node: Any, haf_node: Any, session: Any, tmp_path: Path) -> None:
+    """Posts, edits and deletes are checked against the lite account's authority, not a pinned key."""
+    grace = tmp_path / "grace.json"
+    rc, g1 = gw.client("reply", "--identity", str(grace), "--name", "grace", "--parent", "initminer/base",
+                       "--body", "grace joins")
+    assert rc == 0 and g1["ok"] is True, g1
+    rc, g2 = gw.client("reply", "--identity", str(grace), "--name", "grace", "--parent", "initminer/base",
+                       "--body", "grace replies again")
+    assert rc == 1 and g2["code"] == "relay_unavailable", g2  # registered here, not indexed yet
+    head = settle(init_node, haf_node)
+    rc, g2 = gw.client("reply", "--identity", str(grace), "--name", "grace", "--parent", "initminer/base",
+                       "--body", "grace replies again")
+    assert rc == 0 and g2["ok"] is True, g2
+
+    # a key outside grace's posting authority: refused before anything is broadcast or counted
+    stranger = tmp_path / "stranger.json"
+    rc, impostor = gw.client("reply", "--identity", str(grace), "--name", "grace", "--parent", "initminer/base",
+                             "--body", "not grace at all", "--sign-with", str(stranger))
+    assert rc == 1 and impostor["code"] == "auth_failed", impostor
+    rc, root_impostor = gw.client("post", "--identity", str(grace), "--name", "grace", "--category", "test",
+                                  "--title", "not grace either", "--body", "not grace's root post",
+                                  "--sign-with", str(stranger))
+    assert rc == 1 and root_impostor["code"] == "auth_failed", root_impostor
+    settle(init_node, haf_node)
+    bodies = [op["body"] for op in chain_ops(session, "comment_operation", head)]
+    assert "not grace at all" not in bodies and "not grace's root post" not in bodies, bodies
+    assert scalar(session, "SELECT replies FROM lite_gateway.quota_ledger WHERE did='did:lite:grace' "
+                           "ORDER BY day DESC LIMIT 1") == 2
+    assert scalar(session, "SELECT root_posts FROM lite_gateway.quota_ledger WHERE did='did:lite:grace' "
+                           "ORDER BY day DESC LIMIT 1") == 0
+
+    # someone else's post: not_owner with grace's own key, auth_failed with a key in nobody's authority
+    edit_alices = ("edit", "--identity", str(grace), "--name", "grace", "--l1-author", GATE,
+                   "--permlink", scalar(session, "SELECT permlink FROM lite_gateway.posts WHERE did='did:lite:alice' "
+                                                 "AND kind='reply' AND deleted_at IS NULL ORDER BY created_at LIMIT 1"),
+                   "--parent-author", "initminer", "--parent-permlink", "base", "--body", "hijacked")
+    rc, not_owner = gw.client(*edit_alices)
+    assert rc == 1 and not_owner["code"] == "not_owner", not_owner
+    rc, nobody = gw.client(*edit_alices, "--sign-with", str(stranger))
+    assert rc == 1 and nobody["code"] == "auth_failed", nobody
+
+    # a phone key added to grace's posting authority after her posts edits and deletes them
+    phone = tmp_path / "grace-phone.json"
+    rc, added = gw.client("authority-edit", "--identity", str(grace), "--name", "grace", "--action", "add-device",
+                          "--key", str(phone))
+    assert rc == 0 and added["ok"] is True, added
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, added["trx_id"]) == "applied"
+    before = bridge_post(session, GATE, g1["permlink"])
+    rc, edited = gw.client("edit", "--identity", str(grace), "--name", "grace", "--l1-author", GATE,
+                           "--permlink", g1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                           "--body", "grace edits from her phone", "--sign-with", str(phone))
+    assert rc == 0 and edited["ok"] is True, edited
+    # two keys of the authority: the phone retracts, the original key attests the tombstone
+    rc, deleted = gw.client("delete", "--identity", str(grace), "--name", "grace", "--l1-author", GATE,
+                            "--permlink", g2["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                            "--sign-with", str(phone), "--tombstone-sign-with", str(posting_key_file(grace, tmp_path)))
+    assert rc == 0 and deleted["ok"] is True and deleted["mode"] == "l1_delete", deleted
+    settle(init_node, haf_node)
+    after = bridge_post(session, GATE, g1["permlink"])
+    assert after["current_hash"] != before["current_hash"] and after["is_current"] is True, (before, after)
+    assert bridge_post(session, GATE, g2["permlink"])["retracted_block"] is not None
+
+    # henry lists grace as an account member of his posting authority: grace's key acts for henry
+    henry = tmp_path / "henry.json"
+    rc, h1 = gw.client("reply", "--identity", str(henry), "--name", "henry", "--parent", "initminer/base",
+                       "--body", "henry joins")
+    assert rc == 0 and h1["ok"] is True, h1
+    settle(init_node, haf_node)
+    henry_posting = json.loads(henry.read_text())["postingPublicKey"]
+    delegated = {"weight_threshold": 1,
+                 "key_auths": [{"member": {"type": "secp256k1", "value": henry_posting}, "weight": 1}],
+                 "account_auths": [{"member": "did:lite:grace", "weight": 1}]}
+    rc, set_posting = gw.client("authority-edit", "--identity", str(henry), "--name", "henry", "--action", "set",
+                                "--role", "posting", "--authority", json.dumps(delegated))
+    assert rc == 0 and set_posting["ok"] is True, set_posting
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, set_posting["trx_id"]) == "applied"
+    as_grace = ("--sign-with", str(posting_key_file(grace, tmp_path)))
+    rc, follow = gw.client("l2", "--identity", str(henry), "--name", "henry", "--method", "follow",
+                           "--app", LS, "--args", json.dumps({"following": "did:lite:alice"}), *as_grace)
+    assert rc == 0 and follow["ok"] is True, follow
+    rc, h2 = gw.client("reply", "--identity", str(henry), "--name", "henry", "--parent", "initminer/base",
+                       "--body", "henry, by grace's key", *as_grace)
+    assert rc == 0 and h2["ok"] is True, h2
+    rc, h_edit = gw.client("edit", "--identity", str(henry), "--name", "henry", "--l1-author", GATE,
+                           "--permlink", h1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                           "--body", "henry, edited by grace's key", *as_grace)
+    assert rc == 0 and h_edit["ok"] is True, h_edit
+    settle(init_node, haf_node)
+    assert attested_did(session, GATE, h2["permlink"]) == "did:lite:henry"
+    assert bridge_post(session, GATE, h1["permlink"])["is_current"] is True
 
 
 # --------------------------------------------------------------------------- #

@@ -1,6 +1,5 @@
 import {
   createLiteIdentity,
-  decodePublicKey,
   generateKeyPair,
   l2Expiration,
   linkOp,
@@ -19,7 +18,7 @@ import { loadConfig } from '../src/config';
 import type { Db, Queryable } from '../src/db/client';
 import { createGraduationPolicy } from '../src/graduation/policies';
 import { TreasuryMonitor } from '../src/treasury/pass';
-import { FakeL1, l1Account, withGraduation } from './fakes';
+import { FakeAuthorities, FakeL1, l1Account, withGraduation } from './fakes';
 
 const CREATOR = 'creator';
 const CREATOR_WIF = generateKeyPair().wif;
@@ -51,7 +50,7 @@ type Attempt = {
 
 /** lite_account / lite_posts as graduation reads them, and lite_gateway.graduations. */
 class FakeGraduationDb implements Db {
-  readonly posting = new Map<string, string[]>();
+  readonly authorities = new FakeAuthorities();
   readonly linked = new Map<string, string>();
   /** reward_totals: attester -> gateway -> hbd_total */
   readonly rewards = new Map<string, Record<string, string>>();
@@ -59,14 +58,17 @@ class FakeGraduationDb implements Db {
   private nextId = 1;
 
   register(identity: LiteIdentity, rewardsHbd = '0'): void {
-    this.posting.set(identity.name, [identity.postingPublicKey]);
+    this.authorities.set(`did:lite:${identity.name}`, 'posting', { keys: [identity.postingPublicKey] });
     this.rewards.set(identity.name, { gate1: rewardsHbd });
   }
 
   query = async <R>(text: string, params: unknown[] = []): Promise<R[]> => {
     const rows = (r: unknown[]): R[] => (isRows<R>(r) ? r : []);
     const name = String(params[0]);
-    if (text.includes('FROM lite_account.lite_accounts')) return rows(this.posting.has(name) ? [{ x: 1 }] : []);
+    const resolved = this.authorities.answer(text, params);
+    if (resolved) return rows(resolved);
+    if (text.includes('FROM lite_account.lite_accounts'))
+      return rows(this.authorities.roles.has(`did:lite:${name}`) ? [{ x: 1 }] : []);
     if (text.includes('lite_account.linked_account(')) {
       const account = this.linked.get(name);
       return rows(account ? [{ account }] : []);
@@ -76,12 +78,6 @@ class FakeGraduationDb implements Db {
       const totals = this.rewards.get(name) ?? {};
       const total = gates.reduce((sum, g) => sum + Number(totals[g] ?? 0), 0);
       return rows([{ total: total.toFixed(3) }]);
-    }
-    if (text.includes('FROM lite_account.lite_authority_threshold'))
-      return rows(this.posting.has(name) && params[1] === 'posting' ? [{ weight_threshold: 1 }] : []);
-    if (text.includes('FROM lite_account.lite_authority_key')) {
-      const keys = params[1] === 'posting' ? (this.posting.get(name) ?? []) : [];
-      return rows(keys.map((k) => ({ public_key: decodePublicKey(k), weight: 1 })));
     }
     if (text.includes('INSERT INTO lite_gateway.identities'))
       return rows([{ tier: 'probation', registered_at: null, banned_at: null, banned_reason: null }]);

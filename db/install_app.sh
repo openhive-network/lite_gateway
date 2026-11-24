@@ -65,16 +65,22 @@ done
 echo "Granting the service role its access..."
 # Read-only on the app schemas the service joins against; a database where an app is not
 # installed yet simply gets no grant for it (the service reports that in /health).
+# l2.resolve_authority runs as its caller (it is not SECURITY DEFINER), so the service role
+# also reads what it and lite_account's resolver read: the resolver registry, the context
+# views, the L1 authorities an account member may name, and executes those functions.
 psql "$POSTGRES_ACCESS" -v ON_ERROR_STOP=on <<SQL
 GRANT USAGE ON SCHEMA ${SCHEMA} TO "${SERVICE_ROLE}";
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${SCHEMA} TO "${SERVICE_ROLE}";
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${SCHEMA} TO "${SERVICE_ROLE}";
 SELECT format('GRANT USAGE ON SCHEMA %I TO %I', split_part(obj, '.', 1), '${SERVICE_ROLE}')
-FROM unnest(ARRAY['lite_account.lite_accounts', 'lite_account.lite_authority_threshold', 'lite_account.lite_authority_key', 'lite_account.lite_authority_account', 'lite_account.lite_key_types', 'lite_posts.bridge_gates', 'lite_posts.bridge_posts', 'lite_posts.attested_posts', 'lite_posts.reward_totals']) AS obj
+FROM unnest(ARRAY['lite_account.lite_accounts', 'lite_account.lite_authority_threshold', 'lite_account.lite_authority_key', 'lite_account.lite_authority_account', 'lite_account.lite_key_types', 'lite_posts.bridge_gates', 'lite_posts.bridge_posts', 'lite_posts.attested_posts', 'lite_posts.reward_totals', 'lite_account.blocks_view', 'l2.resolver_registry', 'l2.authority_threshold', 'l2.authority_key', 'l2.authority_account', 'l2.accounts_view']) AS obj
 WHERE to_regclass(obj) IS NOT NULL \gexec
 SELECT format('GRANT SELECT ON %s TO %I', obj, '${SERVICE_ROLE}')
-FROM unnest(ARRAY['lite_account.lite_accounts', 'lite_account.lite_authority_threshold', 'lite_account.lite_authority_key', 'lite_account.lite_authority_account', 'lite_account.lite_key_types', 'lite_posts.bridge_gates', 'lite_posts.bridge_posts', 'lite_posts.attested_posts', 'lite_posts.reward_totals']) AS obj
+FROM unnest(ARRAY['lite_account.lite_accounts', 'lite_account.lite_authority_threshold', 'lite_account.lite_authority_key', 'lite_account.lite_authority_account', 'lite_account.lite_key_types', 'lite_posts.bridge_gates', 'lite_posts.bridge_posts', 'lite_posts.attested_posts', 'lite_posts.reward_totals', 'lite_account.blocks_view', 'l2.resolver_registry', 'l2.authority_threshold', 'l2.authority_key', 'l2.authority_account', 'l2.accounts_view']) AS obj
 WHERE to_regclass(obj) IS NOT NULL \gexec
+SELECT format('GRANT EXECUTE ON FUNCTION %s TO %I', p.oid::regprocedure, '${SERVICE_ROLE}')
+FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE (n.nspname, p.proname) IN (('l2', 'resolve_authority'), ('l2', 'check_authority'), ('lite_account', 'lite_resolve'), ('lite_account', 'block_time')) \gexec
 SQL
 
 echo "${SCHEMA} installed."
