@@ -13,7 +13,8 @@ import {
 } from '../db/graduations';
 import { liteLinkedAccount, liteNameExists } from '../db/haf';
 import { fail, GatewayError, shortErrorMessage } from '../errors';
-import { broadcastL2, requireSignerAuthority } from '../relay/l2';
+import { requireSignerAuthority } from '../relay/authority';
+import { broadcastL2 } from '../relay/l2';
 import { requireNotBanned, type RelayDeps } from '../relay/service';
 import { validateGraduationLink, type ValidatedLink } from '../relay/validate';
 import type { GraduateRequest } from '../schema';

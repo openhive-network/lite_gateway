@@ -293,7 +293,8 @@ const errorResponses = {
     content: { 'application/json': { schema: ref('RelayError') } }
   },
   '403': {
-    description: 'banned identity or not the post owner',
+    description:
+      "auth_failed (the signatures do not satisfy the lite account's authority), banned identity or not the post owner",
     content: { 'application/json': { schema: ref('RelayError') } }
   },
   '404': {
@@ -333,11 +334,21 @@ const relayResponses = {
 
 const jsonBody = (schema: string) => ({ required: true, content: { 'application/json': { schema: ref(schema) } } });
 
+/** How every relay route decides that signatures satisfy a lite account's authority. */
+const AUTHORITY_RULE =
+  "An authority is checked as the chain apps check it (l2_framework's l2.resolve_authority as of lite_account's head " +
+  'block): the weights of the signing key members against the threshold, key members whose expires has passed not ' +
+  'counting, an account member counting when its own authority of the same role is satisfied (at most 4 levels deep). ' +
+  'Every shortfall is auth_failed, checked before anything is broadcast or counted.';
+
 const NEW_POST_DESCRIPTION =
   'Validates the L2 transactions (attest_post signed by the lite posting key over the exact content; an unsigned ' +
-  "register_account on the first post), checks the identity's daily quota and the gate account's posting interval, " +
+  "register_account on the first post), checks that an existing account's attest_post signers satisfy its posting " +
+  'authority (auth_failed) and answers relay_unavailable + retry_after_s for an account registered moments ago that ' +
+  "lite_account has not indexed yet; then checks the identity's daily quota and the gate account's posting interval, " +
   'then broadcasts comment + custom_jsons as one L1 transaction signed by the gate account named in attest_post.l1_author. ' +
-  "That account must be one of this gateway's (GET /gates/next tells the client which to sign for).";
+  "That account must be one of this gateway's (GET /gates/next tells the client which to sign for). " +
+  AUTHORITY_RULE;
 
 export function buildOpenApi(publicUrl: string): Record<string, unknown> {
   return {
@@ -492,7 +503,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay an edit of a bridged post',
           description:
-            'Re-posts the comment with new content and a new attestation, from the same gate account (L1 identifies a comment by author + permlink). lite_posts treats it as a new version, current once attested. Must be signed by the key that attested the post. 501 when the operator turned edits off (LITE_GATEWAY_ENABLE_EDITS=false).',
+            "Re-posts the comment with new content and a new attestation, from the same gate account (L1 identifies a comment by author + permlink). lite_posts treats it as a new version, current once attested. attest_post must be signed by keys satisfying the attester's posting authority (auth_failed), not necessarily the key that attested the post; the post must be that attester's (not_owner). 501 when the operator turned edits off (LITE_GATEWAY_ENABLE_EDITS=false). " +
+            AUTHORITY_RULE,
           requestBody: jsonBody('RelayEditRequest'),
           responses: {
             ...relayResponses,
@@ -508,7 +520,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a delete of a bridged post',
           description:
-            "delete_comment by the gate plus the lite account's signed retract_post. hived refuses to delete a comment with replies, with net-positive votes, or after payout; then the gateway falls back to ONE transaction that blank-edits the comment to the tombstone content (title '', body '[deleted]', tags [], same parent; the json_metadata marker says deleted: true) carrying the same retract_post and, if sent, tombstone_attest_tx, so the tombstone is the lite account's attested version. Without tombstone_attest_tx the tombstone lands unattested. `mode` says which path was taken. 501 when the operator turned deletes off (LITE_GATEWAY_ENABLE_EDITS=false).",
+            "delete_comment by the gate plus the lite account's signed retract_post. hived refuses to delete a comment with replies, with net-positive votes, or after payout; then the gateway falls back to ONE transaction that blank-edits the comment to the tombstone content (title '', body '[deleted]', tags [], same parent; the json_metadata marker says deleted: true) carrying the same retract_post and, if sent, tombstone_attest_tx, so the tombstone is the lite account's attested version. Without tombstone_attest_tx the tombstone lands unattested. `mode` says which path was taken. retract_tx and tombstone_attest_tx must each be signed by keys satisfying the owner's posting authority (auth_failed); they may be different keys. 501 when the operator turned deletes off (LITE_GATEWAY_ENABLE_EDITS=false). " +
+            AUTHORITY_RULE,
           requestBody: jsonBody('RelayDeleteRequest'),
           responses: {
             ...relayResponses,
@@ -525,7 +538,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a lite-signed L2 transaction (e.g. lite_social ops)',
           description:
-            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, a current authority of that lite account in lite_account (auth_failed): posting for a social operation and a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). Direct key members whose expires is at or before lite_account's head block time do not count. All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate.",
+            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, an authority of that lite account (auth_failed): posting for a social operation and a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate. " +
+            AUTHORITY_RULE,
           requestBody: jsonBody('L2RelayRequest'),
           responses: {
             '202': { description: 'broadcast', content: { 'application/json': { schema: ref('L2Relayed') } } },
@@ -667,7 +681,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
             tombstone_attest_tx: {
               ...ref('L2Transaction'),
               description:
-                'optional: one attest_post for the same l1_author/permlink over the tombstone content, signed by the key that signed retract_tx; used only if L1 refuses delete_comment'
+                'optional: one attest_post for the same l1_author/permlink over the tombstone content, signed by keys satisfying the posting authority (not necessarily the retract_tx key); used only if L1 refuses delete_comment'
             },
             client_id: { type: 'string', maxLength: 128 }
           }

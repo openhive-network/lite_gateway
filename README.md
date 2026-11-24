@@ -24,7 +24,9 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
 
 - **Relays** replies (`POST /reply`) and root posts (`POST /post`): validates the L2
   transactions (attestation signed by the lite posting key over the exact content, unsigned
-  `register_account` on the first post), applies per-identity daily quotas and the gate
+  `register_account` on the first post), checks every lite signature against the lite
+  account's authority as the chain apps will (`l2.resolve_authority`: weights, expiry,
+  account members; `auth_failed` otherwise, nothing broadcast), applies per-identity daily quotas and the gate
   account's hived posting intervals, broadcasts one L1 transaction signed with the gate's
   posting key, records the post.
 - **Pools** several gate accounts and tells clients which one to sign for (`GET /gates/next`).
@@ -34,11 +36,12 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
   queue" below).
 - **Edits and deletes** (`POST /edit`, `POST /delete`) go to the account that posted the
   original: L1 identifies a comment by (author, permlink), so a post is bound to its gate
-  account for life. An edit is a new version the lite account attests. When hived refuses
-  `delete_comment` (replies, net-positive votes, after payout) the delete falls back to a
-  blank-edit **tombstone** (`[deleted]`, attested by the lite account when the client sends
-  `tombstone_attest_tx`); the response's `mode` says which happened. On by default;
-  `LITE_GATEWAY_ENABLE_EDITS=false` turns both off.
+  account for life, and to its lite account rather than to a key: any keys satisfying the
+  account's posting authority may edit or delete it. An edit is a new version the lite
+  account attests. When hived refuses `delete_comment` (replies, net-positive votes, after
+  payout) the delete falls back to a blank-edit **tombstone** (`[deleted]`, attested by the
+  lite account when the client sends `tombstone_attest_tx`); the response's `mode` says which
+  happened. On by default; `LITE_GATEWAY_ENABLE_EDITS=false` turns both off.
 - **Registration policy**: optional CAPTCHA, and a lite name must be free in both the lite
   registry and L1 accounts (`GET /names/{name}/availability`), so it can be carried over at
   graduation.

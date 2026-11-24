@@ -40,7 +40,7 @@ table in the HAF repo lists the remaining open ones.
 
 - A bridged comment can only be edited or deleted by the L1 account that posted it, so every
   post is bound to its gate account for life.
-  - `posts(l1_author, permlink, did, attest_signer)` records the binding and the device key.
+  - `posts(l1_author, permlink, did, attest_signer)` records the binding and, for information only, the key that attested it: edits and deletes check the lite account's posting authority, not that key.
   - Retiring an account from the pool (`gateways.accepts_new = false`) keeps its key and its
     edit/delete duty; `enabled = false` (key removed) makes its posts read-only.
   - A client that posted through gateway A cannot edit through gateway B
@@ -112,12 +112,27 @@ Settled with the plan's D1–D5 (§6, §5.0a; Eric Frias, 2026-10-25/26):
   attempt per DID per hour, the 5 HIVE working balance, the `lite_graduation` marker in
   `json_metadata`.
 
+## Relayed payloads are checked by the chain's resolver (2026-11-24)
+
+Eric Frias, lite_gateway#31:
+
+- Every lite-signed payload the gateway relays (`/reply`, `/post`, `/edit`, `/delete` with its
+  tombstone attestation, `/l2`, `/graduate`) is checked against the lite account's authority
+  **by calling l2_framework's `l2.resolve_authority`** with the recovered keys at
+  lite_account's head block (`service/src/relay/authority.ts`), not by a TypeScript copy of
+  the rule. The chain app is the validator; a stricter gateway refuses what the chain
+  accepts, a looser one wastes broadcasts. Account members, thresholds and expiry therefore
+  follow lite_account's resolver as it evolves.
+- A post belongs to its lite account (`posts.did`), not to a key: `attest_signer` is kept as
+  information only. Any shortfall is `auth_failed`, before anything is broadcast or counted.
+- The resolver runs as its caller, so `db/install_app.sh` grants the service role what the
+  resolver and lite_account's resolver read; a change to what they read needs a grant here.
+- A first post's `register_tx` is still validated by the package alone (nothing is indexed
+  yet); a later post of an account this gateway registered but lite_account has not indexed
+  answers `relay_unavailable` + `retry_after_s` rather than going out unchecked.
+
 ## Still open
 
-- Authority lookups against the lite_account app for edits and deletes (lets any current
-  posting key edit, not only the attesting device key). `POST /l2` already checks a relayed
-  transaction against the actor's current, unexpired keys (direct key members only): posting,
-  or the edited role's editors for `lite_account.update_authority`.
 - Tiered pools: modelled as several pools; promotion rules not written.
 - CAPTCHA provider for the public deployment (Turnstile implemented; hCaptcha would be a
   second `CaptchaVerifier`).

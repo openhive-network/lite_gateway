@@ -20,6 +20,7 @@ browser (@hiveio/lite-account)             lite_gateway service                 
 | `schema.ts`                        | zod shape checks for the three request bodies                                                                                 |
 | `relay/validate.ts`                | semantics: wraps the package's pure `validateLiteReply`; `retract_post` validation                                            |
 | `relay/service.ts`                 | the orchestration: gate binding, ban, registration policy, quota, slot claim, broadcast, bookkeeping, compensation on failure |
+| `relay/authority.ts`               | the one authority check of every relay route (`l2.resolve_authority`), and the editor roles of an `update_authority`          |
 | `relay/l2.ts`                      | `POST /l2`: signer check against the op's editor authorities, per-DID windows, gate slot, one `custom_json`                   |
 | `relay/queue.ts`                   | the root-post queue: enqueue, due-time estimate, scheduling pass and timer, dequeue, cancel                                   |
 | `db/gateways.ts`                   | pool table, atomic slot claim/release, "next account"                                                                         |
@@ -27,7 +28,7 @@ browser (@hiveio/lite-account)             lite_gateway service                 
 | `db/posts.ts`                      | what we relayed, for edit/delete ownership                                                                                    |
 | `db/root-queue.ts`                 | `root_queue` rows: atomic state transitions, gate reservations                                                                |
 | `db/l2-relays.ts`                  | `l2_relays`: relayed L2 transactions, the per-DID rate windows per budget (atomic take / complete / drop)                     |
-| `db/haf.ts`                        | reads from the HAF apps and views (a lite account's current, unexpired authority; `authority_view`)                           |
+| `db/haf.ts`                        | reads from the HAF apps and views (`l2.resolve_authority` at lite_account's head block; `authority_view`)                     |
 | `chain/*`                          | wax chain, bridged comment / delete transactions, `register_gate`                                                             |
 | `captcha.ts`                       | `CaptchaVerifier` interface; `none`, Cloudflare Turnstile                                                                     |
 | `routes/*`, `app.ts`, `openapi.ts` | the HTTP surface                                                                                                              |

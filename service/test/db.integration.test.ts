@@ -23,6 +23,33 @@ import { GRADUATION_OFF } from './fakes';
 const url = process.env.LITE_GATEWAY_TEST_DB_URL;
 const log = pino({ level: 'silent' });
 
+/**
+ * A bare PostgreSQL has neither HAF nor the lite apps (.aidev/test-stack.compose.yml). Stand
+ * in for what a new post's admission reads of them: `names` indexed by lite_account at head
+ * block 1, and an l2.resolve_authority that accepts any signer (the authority rule is covered
+ * by the unit tests and the e2e). Nothing is created on a database that has any of the real
+ * schemas. Returns the cleanup.
+ */
+async function standInLiteApps(db: Db, names: string[]): Promise<() => Promise<void>> {
+  const present = await db.query<{ present: boolean }>(
+    `SELECT to_regnamespace('lite_account') IS NOT NULL OR to_regnamespace('l2') IS NOT NULL
+         OR to_regnamespace('hafd') IS NOT NULL AS present`
+  );
+  if (present[0]?.present !== false) return async () => undefined;
+  await db.query(`CREATE SCHEMA lite_account; CREATE SCHEMA l2; CREATE SCHEMA hafd`);
+  await db.query(`CREATE TABLE lite_account.lite_accounts (name TEXT PRIMARY KEY)`);
+  await db.query(`INSERT INTO lite_account.lite_accounts SELECT unnest($1::text[])`, [names]);
+  await db.query(`CREATE TABLE hafd.contexts (name TEXT PRIMARY KEY, current_block_num INT NOT NULL)`);
+  await db.query(`INSERT INTO hafd.contexts VALUES ('lite_account', 1)`);
+  await db.query(
+    `CREATE FUNCTION l2.resolve_authority(TEXT, TEXT, BYTEA[], INT, INT DEFAULT 4) RETURNS BOOLEAN
+       LANGUAGE sql AS 'SELECT cardinality($3) > 0'`
+  );
+  return async () => {
+    await db.query(`DROP SCHEMA lite_account, l2, hafd CASCADE`);
+  };
+}
+
 describe.skipIf(!url)('lite_gateway schema (integration)', () => {
   let db: Db;
   const gates = [
@@ -313,17 +340,23 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     await db.query(`DELETE FROM lite_gateway.identities WHERE did LIKE 'did:lite:itest-q%'`);
   };
 
+  let dropLiteApps: () => Promise<void>;
+
   beforeAll(async () => {
     db = createDb(url ?? '');
     await cleanup();
     await syncGateways(db, [gate]);
-    // registered here, so admission never consults the lite_account app (absent from this database)
+    dropLiteApps = await standInLiteApps(
+      db,
+      Object.values(users).map((u) => u.name)
+    );
     await db.query(
       `INSERT INTO lite_gateway.identities (did, registered_at) VALUES ('did:lite:itest-q1', now()), ('did:lite:itest-q2', now())`
     );
   });
   afterAll(async () => {
     await cleanup();
+    await dropLiteApps();
     await db.end();
   });
 

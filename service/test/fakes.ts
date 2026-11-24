@@ -1,3 +1,4 @@
+import { decodePublicKey, type LiteIdentity } from '@hiveio/lite-account';
 import type { operation } from '@hiveio/wax';
 import type { ChainEconomics, L1, L1Account } from '../src/chain/l1';
 import type { GatewayConfig } from '../src/config';
@@ -86,4 +87,48 @@ export function withGraduation(deps: RelayDeps, l1: L1 = new FakeL1(), db: Query
     policy: createGraduationPolicy({ cfg: deps.cfg, db, l1, log: deps.log }),
     metrics: new GraduationMetrics()
   };
+}
+
+/** One role of a fake lite account: key members and account members (DIDs), weight 1 each. */
+export type FakeRole = { keys: string[]; accounts?: string[]; threshold?: number };
+
+/**
+ * Lite authorities answered the way l2.resolve_authority resolves them: per DID and role, the
+ * unexpired signing keys and the account members whose own authority of the same role is
+ * satisfied (at most 4 levels deep) weigh 1 each against the threshold (default 1).
+ */
+export class FakeAuthorities {
+  readonly roles = new Map<string, Record<string, FakeRole>>();
+  /** Keys whose expires lite_account's head block time has passed. */
+  readonly expired = new Set<string>();
+
+  set(did: string, role: string, members: FakeRole): void {
+    this.roles.set(did, { ...this.roles.get(did), [role]: members });
+  }
+
+  /** The owner and posting key of a freshly registered identity. */
+  register(identity: LiteIdentity): void {
+    const did = `did:lite:${identity.name}`;
+    this.set(did, 'owner', { keys: [identity.ownerPublicKey] });
+    this.set(did, 'posting', { keys: [identity.postingPublicKey] });
+  }
+
+  satisfied(did: string, role: string, signers: Uint8Array[], depth = 4): boolean {
+    const members = this.roles.get(did)?.[role];
+    if (!members) return false;
+    const signed = (key: string): boolean => {
+      const bytes = Buffer.from(decodePublicKey(key));
+      return !this.expired.has(key) && signers.some((s) => bytes.equals(Buffer.from(s)));
+    };
+    let weight = members.keys.filter(signed).length;
+    if (depth > 0) weight += (members.accounts ?? []).filter((a) => this.satisfied(a, role, signers, depth - 1)).length;
+    return weight >= (members.threshold ?? 1);
+  }
+
+  /** The rows of an l2.resolve_authority statement, or undefined for any other statement. */
+  answer(text: string, params: unknown[]): { satisfied: boolean }[] | undefined {
+    if (!text.includes('l2.resolve_authority')) return undefined;
+    const keys = Array.isArray(params[2]) ? params[2].filter((k): k is Uint8Array => k instanceof Uint8Array) : [];
+    return [{ satisfied: this.satisfied(String(params[0]), String(params[1]), keys) }];
+  }
 }
