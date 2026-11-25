@@ -65,6 +65,31 @@ describe('gatewayUrlToPublish', () => {
       expect(String(warn.mock.calls[0]?.[1])).to.contain('LITE_GATEWAY_PUBLIC_URL');
     }
   });
+  it('publishes nothing for a URL that new URL() accepts but lite_posts would store as NULL', async () => {
+    const tooLong = `https://gw.example/${'a'.repeat(512 - 'https://gw.example/'.length + 1)}`;
+    const refused: [string, string][] = [
+      ['http:gw.example/api', 'not an absolute http(s) URL'],
+      [` ${URL_A}`, 'not an absolute http(s) URL'],
+      [`${URL_A} `, 'not an absolute http(s) URL'],
+      ['https://gw.example/a b', 'not an absolute http(s) URL'],
+      [tooLong, 'longer than 512 bytes']
+    ];
+    for (const [url, why] of refused) {
+      expect(new URL(url).protocol).to.match(/^https?:$/);
+      const { log, warn } = logger();
+      expect(await gatewayUrlToPublish(db(true), url, log)).to.equal(undefined);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[1])).to.contain('LITE_GATEWAY_PUBLIC_URL').and.to.contain(why);
+    }
+  });
+  it('publishes the exact configured string up to 512 bytes, scheme in any case', async () => {
+    const longest = `https://gw.example/${'a'.repeat(512 - 'https://gw.example/'.length)}`;
+    for (const url of [longest, 'HTTPS://gw.example/api', 'https://gw.example?x=1', 'https://[::1]:8080/a#b']) {
+      const { log, warn } = logger();
+      expect(await gatewayUrlToPublish(db(true), url, log)).to.equal(url);
+      expect(warn).not.toHaveBeenCalled();
+    }
+  });
   it('publishes nothing to a lite_posts without the gateway_url column and warns once naming the upgrade', async () => {
     const { log, warn } = logger();
     expect(await gatewayUrlToPublish(db(false), URL_A, log)).to.equal(undefined);

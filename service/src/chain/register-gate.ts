@@ -13,8 +13,8 @@ export type RegistrationPlan =
 
 /**
  * Decides one account's registration from what lite_posts indexed. `gatewayUrl` is the URL to
- * publish on chain, undefined when there is none to publish (the configured URL is not absolute,
- * or lite_posts does not index URLs): then a registered account is left alone whatever its row says.
+ * publish on chain, undefined when there is none to publish (lite_posts would not store the
+ * configured URL, or does not index URLs): then a registered account is left alone whatever its row says.
  */
 export function planGateRegistration(
   indexed: IndexedGate | undefined,
@@ -25,25 +25,38 @@ export function planGateRegistration(
   return { outcome: 'already_registered' };
 }
 
-function isAbsoluteHttpUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
+// Copied from lite_posts#22's valid_gateway_url (db/lite_posts.sql, lite_posts c1c2d2c), which stores
+// args.gateway_url only when it is at most 512 bytes and matches
+//   ^https?://[^\x01-\x20\x7f/?#]+([/?#][^\x01-\x20\x7f]*)?$
+// and NULL otherwise. \p{Cc} plus space covers \x01-\x20 and \x7f, and also refuses NUL and U+0080-U+009F:
+// a URL refused here that lite_posts would store only goes unpublished, never re-broadcast.
+const MAX_GATEWAY_URL_BYTES = 512;
+const GATEWAY_URL_PATTERN = /^https?:\/\/[^\p{Cc} /?#]+([/?#][^\p{Cc} ]*)?$/iu;
+
+/** Why lite_posts would index `value` as NULL, or undefined when it stores `value` as is. */
+function gatewayUrlRefusal(value: string): string | undefined {
+  if (Buffer.byteLength(value, 'utf8') > MAX_GATEWAY_URL_BYTES) {
+    return `it is longer than ${MAX_GATEWAY_URL_BYTES} bytes`;
   }
+  if (!GATEWAY_URL_PATTERN.test(value)) {
+    return 'it is not an absolute http(s) URL of the form http(s)://host[/path], without spaces or control characters';
+  }
+  return undefined;
 }
 
 /**
- * The URL this startup publishes in `register_gate`: the configured public URL when it is an
- * absolute http(s) URL and lite_posts indexes it, otherwise undefined, with one warning saying why.
+ * The URL this startup publishes in `register_gate`: the configured public URL, exactly as
+ * configured, when lite_posts would store it and indexes gateway URLs at all; otherwise undefined,
+ * with one warning saying why.
  */
 export async function gatewayUrlToPublish(db: Queryable, publicUrl: string, log: Logger): Promise<string | undefined> {
-  if (!isAbsoluteHttpUrl(publicUrl)) {
+  const refusal = gatewayUrlRefusal(publicUrl);
+  if (refusal !== undefined) {
     log.warn(
       { publicUrl },
-      'LITE_GATEWAY_PUBLIC_URL is not an absolute http(s) URL; register_gate goes out without gateway_url ' +
-        'and frontends cannot tell this gateway owns its gate accounts. Set it to e.g. https://api.example/lite-gateway-api'
+      `LITE_GATEWAY_PUBLIC_URL is not publishable because ${refusal}, so lite_posts would index it as NULL; ` +
+        'register_gate goes out without gateway_url and frontends cannot tell this gateway owns its gate accounts. ' +
+        'Set it to e.g. https://api.example/lite-gateway-api'
     );
     return undefined;
   }
