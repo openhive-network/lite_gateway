@@ -4,7 +4,7 @@ import { createBroadcaster } from './chain/bridge';
 import { connectChain } from './chain/hive';
 import { createHivedProbe } from './chain/hived-probe';
 import { createL1 } from './chain/l1';
-import { ensureGateRegistered } from './chain/register-gate';
+import { ensureGateRegistered, gatewayUrlToPublish } from './chain/register-gate';
 import { graduationAvailable, loadConfig, treasuryEnabled, type GateKey } from './config';
 import { createDb } from './db/client';
 import { syncGateways } from './db/gateways';
@@ -23,10 +23,11 @@ async function main(): Promise<void> {
   const gates = new Map<string, GateKey>(cfg.gates.map((g) => [g.account, g]));
 
   await syncGateways(db, cfg.gates);
+  const gatewayUrl = await gatewayUrlToPublish(db, cfg.publicUrl, log);
   for (const gate of cfg.gates) {
     try {
-      const outcome = await ensureGateRegistered(db, chain, cfg.apps, cfg.chainId, gate);
-      log.info({ gate: gate.account, pool: gate.pool, outcome }, 'gate registration checked');
+      const outcome = await ensureGateRegistered(db, chain, cfg.apps, cfg.chainId, gate, gatewayUrl);
+      log.info({ gate: gate.account, pool: gate.pool, outcome, gatewayUrl }, 'gate registration checked');
     } catch (error) {
       // Not fatal: the account can still post; its comments are indexed once register_gate lands.
       log.error({ err: error, gate: gate.account }, 'register_gate failed; will post anyway');

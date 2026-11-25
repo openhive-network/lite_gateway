@@ -5,6 +5,7 @@ import { noneCaptcha } from '../src/captcha';
 import type { GatewayConfig } from '../src/config';
 import { createDb, type Db } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
+import { bridgeGatesIndexUrl, indexedGate } from '../src/db/haf';
 import { dropGraduation, markCreated, markFailed, markLinked, takeGraduationSlot } from '../src/db/graduations';
 import { consumeQuota, refundQuota, touchIdentity } from '../src/db/identities';
 import { completeL2Relay, dropL2Relay, takeL2RelaySlot } from '../src/db/l2-relays';
@@ -198,6 +199,54 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
       { account: 'itest-gate-a', enabled: true },
       { account: 'itest-gate-b', enabled: false }
     ]);
+  });
+});
+
+describe.skipIf(!url)('lite_posts.bridge_gates reads (integration)', () => {
+  let db: Db;
+  let standIn = false;
+
+  /** A stand-in bridge_gates as a lite_posts older than lite_posts#22 has it (no gateway_url); never on a real lite_posts. */
+  beforeAll(async () => {
+    db = createDb(url ?? '');
+    const present = await db.query<{ present: boolean }>(`SELECT to_regnamespace('lite_posts') IS NOT NULL AS present`);
+    standIn = present[0]?.present === false;
+    if (!standIn) return;
+    await db.query(`CREATE SCHEMA lite_posts`);
+    await db.query(
+      `CREATE TABLE lite_posts.bridge_gates (account_name TEXT PRIMARY KEY, registered_block INT NOT NULL)`
+    );
+    await db.query(`INSERT INTO lite_posts.bridge_gates VALUES ('itest-gate-old', 41)`);
+  });
+  afterAll(async () => {
+    if (standIn) await db.query(`DROP SCHEMA lite_posts CASCADE`);
+    await db.end();
+  });
+
+  it('reads the registered block with a null URL while the column is missing, then the indexed URL', async (ctx) => {
+    if (!standIn) ctx.skip();
+    expect(await bridgeGatesIndexUrl(db)).to.equal(false);
+    expect(await indexedGate(db, 'itest-gate-old')).to.deep.equal({ registeredBlock: 41, gatewayUrl: null });
+    expect(await indexedGate(db, 'itest-gate-none')).to.equal(undefined);
+
+    await db.query(`ALTER TABLE lite_posts.bridge_gates ADD COLUMN gateway_url TEXT`);
+    await db.query(`INSERT INTO lite_posts.bridge_gates VALUES ('itest-gate-new', 42, 'https://gw.example/api')`);
+    expect(await bridgeGatesIndexUrl(db)).to.equal(true);
+    expect(await indexedGate(db, 'itest-gate-old')).to.deep.equal({ registeredBlock: 41, gatewayUrl: null });
+    expect(await indexedGate(db, 'itest-gate-new')).to.deep.equal({
+      registeredBlock: 42,
+      gatewayUrl: 'https://gw.example/api'
+    });
+  });
+
+  it('answers undefined for the column when lite_posts.bridge_gates does not exist', async (ctx) => {
+    if (!standIn) ctx.skip();
+    await db.query(`ALTER TABLE lite_posts.bridge_gates RENAME TO bridge_gates_renamed`);
+    try {
+      expect(await bridgeGatesIndexUrl(db)).to.equal(undefined);
+    } finally {
+      await db.query(`ALTER TABLE lite_posts.bridge_gates_renamed RENAME TO bridge_gates`);
+    }
   });
 });
 

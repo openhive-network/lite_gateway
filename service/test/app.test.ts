@@ -106,7 +106,13 @@ describe('HTTP surface', () => {
   it('answers the v0 info contract and the health routes', async () => {
     const app = await buildApp(deps(), hivedUp, new TreasuryMonitor(cfg));
     const info = await app.inject({ method: 'GET', url: '/api/lite-reply' });
-    expect(info.json()).to.include({ enabled: true, gate_account: 'gate1', chain_id: MAINNET_CHAIN_ID });
+    expect(info.json()).to.include({
+      enabled: true,
+      gate_account: 'gate1',
+      chain_id: MAINNET_CHAIN_ID,
+      public_url: '/lite-gateway-api'
+    });
+    expect(info.json<{ gate_accounts: string[] }>().gate_accounts).to.deep.equal(['gate1']);
     const health = await app.inject({ method: 'GET', url: '/health' });
     expect(health.statusCode).to.equal(200);
     expect(health.json()).to.include({ status: 'degraded', database: true, gateways: 0 });

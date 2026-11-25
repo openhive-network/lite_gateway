@@ -368,7 +368,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['info'],
           summary: 'What this gateway serves',
           description:
-            'Chain id, app namespace, pools, CAPTCHA policy and limits. gate_account is the account to sign a reply for right now.',
+            'Chain id, app namespace, pools, CAPTCHA policy and limits. gate_account is the account to sign a reply for right now; ' +
+            'gate_accounts are every pool account of this gateway (the L1 authors of the posts it can edit and delete).',
           responses: { '200': { description: 'ok', content: { 'application/json': { schema: ref('Info') } } } }
         }
       },
@@ -713,13 +714,35 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
         RelayError: relayError,
         Info: {
           type: 'object',
-          required: ['enabled', 'gate_account', 'chain_id', 'apps', 'pools', 'captcha', 'limits', 'features'],
+          required: [
+            'enabled',
+            'gate_account',
+            'chain_id',
+            'apps',
+            'pools',
+            'gate_accounts',
+            'public_url',
+            'captcha',
+            'limits',
+            'features'
+          ],
           properties: {
             enabled: { type: 'boolean' },
             gate_account: { type: 'string', description: 'account to sign a reply for right now (v0 contract)' },
             chain_id: { type: 'string' },
             apps: { type: 'object', properties: { account: { type: 'string' }, posts: { type: 'string' } } },
             pools: { type: 'array', items: { type: 'string' } },
+            gate_accounts: {
+              type: 'array',
+              items: { type: 'string' },
+              description:
+                'every configured pool account; only this gateway can edit or delete a post whose L1 author is one'
+            },
+            public_url: {
+              type: 'string',
+              description:
+                'LITE_GATEWAY_PUBLIC_URL; when absolute, the gateway_url its gate accounts publish in register_gate'
+            },
             captcha: { type: 'object', properties: { provider: { type: 'string' }, required: { type: 'boolean' } } },
             limits: {
               type: 'object',

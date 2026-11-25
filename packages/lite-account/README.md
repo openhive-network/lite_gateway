@@ -7,6 +7,8 @@ the gateway service and by frontends such as Denser:
   byte-identical to HAF's `hive.l2_transaction_digest`.
 - `keys` / `sign`: Hive-format secp256k1 keys and canonical recoverable signatures.
 - `ops`: builders for the L2 operations of the `lite_account` and `lite_posts` apps.
+  `registerGateOp(account, gatewayUrl?)` carries the gateway's public base URL as `gateway_url`
+  (lite_posts shows it on the gate's profile); without a URL the op is `{ account }` alone.
 - `names` / `permlink`: name grammars (lite and L1) and permlink minting: a reply gets
   `re-<parent-author>-<parent-permlink>-<hash6><rand4>`, a root post `<title-slug>-<hash6><rand4>`
   (just `<hash6><rand4>` when the title has nothing to slug).

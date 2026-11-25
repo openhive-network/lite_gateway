@@ -81,12 +81,37 @@ export async function l1AccountExists(db: Queryable, name: string): Promise<bool
   return rows.length > 0;
 }
 
-export async function gateRegisteredBlock(db: Queryable, account: string): Promise<number | undefined> {
-  const rows = await db.query<{ registered_block: number }>(
-    `SELECT registered_block FROM lite_posts.bridge_gates WHERE account_name = $1`,
+/** A gate as lite_posts indexed its `register_gate`; `gatewayUrl` is null when none was carried. */
+export type IndexedGate = { registeredBlock: number; gatewayUrl: string | null };
+
+/**
+ * The account's row in lite_posts.bridge_gates, or undefined when it never registered.
+ * Reads `gateway_url` through the row's JSON form, so a lite_posts whose table has no such
+ * column yet answers with a null URL instead of failing.
+ */
+export async function indexedGate(db: Queryable, account: string): Promise<IndexedGate | undefined> {
+  const rows = await db.query<{ registered_block: number; gateway_url: string | null }>(
+    `SELECT g.registered_block, to_jsonb(g) ->> 'gateway_url' AS gateway_url
+       FROM lite_posts.bridge_gates g WHERE g.account_name = $1`,
     [account]
   );
-  return rows[0]?.registered_block;
+  const row = rows[0];
+  return row ? { registeredBlock: row.registered_block, gatewayUrl: row.gateway_url } : undefined;
+}
+
+/**
+ * Whether lite_posts.bridge_gates has a `gateway_url` column (lite_posts indexes the URL of
+ * `register_gate`); undefined when the table itself is missing.
+ */
+export async function bridgeGatesIndexUrl(db: Queryable): Promise<boolean | undefined> {
+  const rows = await db.query<{ has_table: boolean; has_column: boolean }>(
+    `SELECT to_regclass('lite_posts.bridge_gates') IS NOT NULL AS has_table,
+            EXISTS (SELECT 1 FROM pg_attribute
+                     WHERE attrelid = to_regclass('lite_posts.bridge_gates')
+                       AND attname = 'gateway_url' AND NOT attisdropped) AS has_column`
+  );
+  const row = rows[0];
+  return row?.has_table ? row.has_column : undefined;
 }
 
 export type ContextHead = { blockNum: number; blockTime: string | null };
