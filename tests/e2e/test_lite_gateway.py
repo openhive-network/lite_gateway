@@ -898,7 +898,7 @@ def _gateway_url(gateways: list[Gateway], env: dict[str, str], init_node: Any, h
     # ---- a relative URL: never published, nothing re-broadcast, one warning ----
     gw = start("relative", "/lite-gateway-api")
     assert outcomes(gw) == ["already_registered"], gw.log_path.read_text()
-    assert gw.log_path.read_text().count("LITE_GATEWAY_PUBLIC_URL is not an absolute") == 1
+    assert gw.log_path.read_text().count("LITE_GATEWAY_PUBLIC_URL is not publishable") == 1
     assert len(register_gates(session)) == 1
     assert indexed_gateway_url(session, GATE) == PUBLIC_URL
     _, info = http_get(f"{gw.url}/info")
