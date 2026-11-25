@@ -66,6 +66,8 @@ export function registerInfoRoutes(app: FastifyInstance, deps: RelayDeps, spec: 
       chain_id: cfg.chainId,
       apps: cfg.apps,
       pools: [...new Set(cfg.gates.map((g) => g.pool))],
+      gate_accounts: cfg.gates.map((g) => g.account),
+      public_url: cfg.publicUrl,
       captcha: { provider: deps.captcha.provider, required: deps.captcha.required },
       limits: {
         root_posts_per_day: cfg.quota.rootPerDay,

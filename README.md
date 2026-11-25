@@ -48,7 +48,8 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
 - **Graduates** lite accounts to L1 accounts (`GET /names/{name}/graduation`,
   `POST /graduate`) and keeps the account that creates them funded from the pool accounts'
   rewards (see "Graduation" below). Off by default.
-- **Self-registers** each pool account as a gate (`register_gate`) on start.
+- **Self-registers** each pool account as a gate (`register_gate`) on start, publishing this
+  gateway's public URL with it (see "Public URL" below).
 - Serves its **OpenAPI** document at `/` for the haf_api_node Swagger UI, plus `/health` and
   the uniform `/sync-status`.
 
@@ -70,6 +71,26 @@ pnpm --filter @hiveio/lite-gateway start
 
 `pnpm --filter @hiveio/lite-gateway dev` runs from source with reload. The full variable
 list is in `.env.example` and `service/src/config.ts`.
+
+### Public URL
+
+`LITE_GATEWAY_PUBLIC_URL` is this gateway's public base URL, e.g.
+`https://api.hive.blog/lite-gateway-api`. In a deployment it must be an absolute `http://` or
+`https://` URL; the default `/lite-gateway-api` only suits a local run. It is the OpenAPI
+server URL, `public_url` in `GET /info`, and the `gateway_url` every pool account publishes in
+its `register_gate`: lite accounts are global, but only the gateway holding a post's L1 author
+key can edit or delete it, so a frontend reads the author's gateway from its lite_posts
+profile (`lite.get_profile(<gate>).lite.gateway_url`). `GET /info` also lists every pool
+account in `gate_accounts`.
+
+At startup the gateway compares, per pool account, the URL lite_posts indexed with the
+configured one. An unregistered account broadcasts `register_gate` with the URL; a registered
+one whose indexed URL differs (none yet, or the setting changed) broadcasts it once more
+(logged as `url_updated`; lite_posts updates the URL only, `registered_block` stays). The
+decision is taken once per start: a broadcast not indexed yet is repeated at the next restart
+only. A relative URL is never published: registration goes out without it, nothing is
+re-broadcast, and the gateway warns once. A lite_posts without the `gateway_url` column (older
+than lite_posts#22) is treated the same way, with a warning naming the upgrade.
 
 ### Dependency versions
 

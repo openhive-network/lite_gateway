@@ -9,7 +9,11 @@ browser makes).
 
 Scenarios:
   startup       : the gateway broadcasts register_gate for its pool account at startup
-                  (signed by the account's own posting key) -> lite_posts.bridge_gates.
+                  (signed by the account's own posting key), carrying LITE_GATEWAY_PUBLIC_URL as
+                  gateway_url -> lite_posts.bridge_gates; /info lists gate_accounts and public_url.
+  gateway url   : restarts: the same URL broadcasts nothing; a relative URL broadcasts nothing and
+                  warns once; a new URL broadcasts ONE register_gate (url_updated) -> the row's
+                  gateway_url changes, its registered_block does not.
   first reply   : a brand-new identity replies -> ONE L1 tx carrying the comment,
                   register_account and attest_post -> lite_account knows the name,
                   lite_posts indexes the comment and attests it under did:lite:<name>.
@@ -124,6 +128,9 @@ AUTHORITY_RATE_MAX = 5
 CREATOR = "creator"
 RC_DELEGATION = 1_000_000_000
 LATE_EXPIRATION_MIN = "100"
+# the gateway's public URL on its first start, and the one it moves to
+PUBLIC_URL = "https://gw-a.example/lite-gateway-api"
+MOVED_URL = "https://gw-b.example/lite-gateway-api"
 
 
 # --------------------------------------------------------------------------- #
@@ -364,6 +371,30 @@ def relayed_custom_jsons(session, app_id: str) -> list[dict]:
         {"t": CUSTOM_JSON_OP, "id": app_id}).mappings().all()]
 
 
+def register_gates(session: Any) -> list[JsonDict]:
+    """The args of every register_gate op on chain, oldest first."""
+    return [op["args"] for r in relayed_custom_jsons(session, LP) for op in json.loads(r["json"])["operations"]
+            if op["method"] == "register_gate"]
+
+
+def indexed_gateway_url(session: Any, account: str) -> str | None:
+    """lite_posts' gateway_url for the gate: bridge_gates, and, where hivemind's endpoints are
+    installed (not in this harness), lite.get_profile's `lite.gateway_url`, which reads the same row."""
+    url: str | None = scalar(session, "SELECT gateway_url FROM lite_posts.bridge_gates WHERE account_name=:a",
+                             a=account)
+    if scalar(session, "SELECT to_regnamespace('hivemind_endpoints') IS NOT NULL"):
+        profile = scalar(session, "SELECT lite_posts.get_profile(jsonb_build_object('account', CAST(:a AS text)))"
+                         " #>> '{lite,gateway_url}'", a=account)
+        assert profile == url, (profile, url)
+    return url
+
+
+def outcomes(gw: Gateway) -> list[str]:
+    """The register_gate outcomes the gateway logged at startup."""
+    lines = [json.loads(line) for line in gw.log_path.read_text().splitlines() if line.startswith("{")]
+    return [line["outcome"] for line in lines if line.get("msg") == "gate registration checked"]
+
+
 def receipt_status(session, schema: str, trx_id: str):
     """The app's receipt status for the custom_json of L1 transaction `trx_id`."""
     return scalar(session,
@@ -451,10 +482,12 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
         "LITE_GATEWAY_L2_RATE": f"{L2_RATE_MAX}/600",
         "LITE_GATEWAY_AUTHORITY_RATE": f"{AUTHORITY_RATE_MAX}/3600",
         "LITE_GATEWAY_LOG_LEVEL": "debug",
+        "LITE_GATEWAY_PUBLIC_URL": PUBLIC_URL,
     }
     gateways = [Gateway(tmp_path, env, tmp_path / "gateway.log")]
     try:
         _run(gateways[0], init_node, haf_node, session, tmp_path, chain_id)
+        _gateway_url(gateways, env, init_node, haf_node, session, tmp_path)
         _graduation(gateways, env, init_node, haf_node, session, tmp_path)
     except Exception:
         for gw in gateways:
@@ -474,6 +507,11 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     # ---- startup: register_gate was broadcast by the gateway ----
     head = settle(init_node, haf_node)
     assert scalar(session, "SELECT 1 FROM lite_posts.bridge_gates WHERE account_name=:a", a=GATE) == 1
+    assert register_gates(session) == [{"account": GATE, "gateway_url": PUBLIC_URL}]
+    assert indexed_gateway_url(session, GATE) == PUBLIC_URL
+    status, info = http_get(f"{gw.url}/info")
+    assert status == 200 and info["gate_accounts"] == [GATE] and info["public_url"] == PUBLIC_URL, info
+    assert info["gate_account"] == GATE and info["pools"] == ["default"], info
     status, body = http_get(f"{gw.url}/sync-status")
     assert status == 200 and body["last_block_num"] == head, body
     assert body["last_block_time"], body
@@ -836,6 +874,48 @@ def _post_authority(gw: Gateway, init_node: Any, haf_node: Any, session: Any, tm
 # --------------------------------------------------------------------------- #
 # graduation + treasury
 # --------------------------------------------------------------------------- #
+def _gateway_url(gateways: list[Gateway], env: dict[str, str], init_node: Any, haf_node: Any, session: Any,
+                 tmp_path: Path) -> None:
+    """Restarts against the registration of the first start; leaves the last gateway running
+    (gateways[-1]) and `env` on the moved URL, so later starts broadcast nothing more."""
+    block = scalar(session, "SELECT registered_block FROM lite_posts.bridge_gates WHERE account_name=:a", a=GATE)
+
+    def start(label: str, url: str) -> Gateway:
+        for running in gateways:
+            running.stop()
+        started = Gateway(tmp_path, {**env, "LITE_GATEWAY_PORT": str(free_port()), "LITE_GATEWAY_PUBLIC_URL": url},
+                          tmp_path / f"gateway-url-{label}.log")
+        gateways.append(started)
+        started.wait_ready()
+        settle(init_node, haf_node)
+        return started
+
+    # ---- the same URL: nothing to broadcast ----
+    gw = start("same", PUBLIC_URL)
+    assert outcomes(gw) == ["already_registered"], gw.log_path.read_text()
+    assert len(register_gates(session)) == 1
+
+    # ---- a relative URL: never published, nothing re-broadcast, one warning ----
+    gw = start("relative", "/lite-gateway-api")
+    assert outcomes(gw) == ["already_registered"], gw.log_path.read_text()
+    assert gw.log_path.read_text().count("LITE_GATEWAY_PUBLIC_URL is not an absolute") == 1
+    assert len(register_gates(session)) == 1
+    assert indexed_gateway_url(session, GATE) == PUBLIC_URL
+    _, info = http_get(f"{gw.url}/info")
+    assert info["public_url"] == "/lite-gateway-api", info
+
+    # ---- a new URL: ONE register_gate with it; lite_posts moves the URL, not registered_block ----
+    gw = start("moved", MOVED_URL)
+    assert outcomes(gw) == ["url_updated"], gw.log_path.read_text()
+    assert register_gates(session)[1:] == [{"account": GATE, "gateway_url": MOVED_URL}]
+    assert indexed_gateway_url(session, GATE) == MOVED_URL
+    assert scalar(session, "SELECT registered_block FROM lite_posts.bridge_gates WHERE account_name=:a",
+                  a=GATE) == block
+    _, info = http_get(f"{gw.url}/info")
+    assert info["gate_accounts"] == [GATE] and info["public_url"] == MOVED_URL, info
+    env["LITE_GATEWAY_PUBLIC_URL"] = MOVED_URL
+
+
 def chain_ops(session: Any, op_name: str, after_block: int) -> list[JsonDict]:
     """The bodies of the operations of one type after a block, oldest first."""
     return [json.loads(body)["value"] for body, in session.execute(text(
@@ -855,7 +935,7 @@ def wait_for_pass(gw: Gateway, timeout: float = 60) -> JsonDict:
 
 def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, haf_node: Any, session: Any,
                 tmp_path: Path) -> None:
-    gw = gateways[0]
+    gw = gateways[-1]
     hive_api = env["LITE_GATEWAY_HIVE_API"]
     alice, erin, carol, frank = (tmp_path / f"{n}.json" for n in ("alice", "erin", "carol", "frank"))
 
