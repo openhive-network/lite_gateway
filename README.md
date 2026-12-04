@@ -216,7 +216,7 @@ the identity, a second reply, a root post, the root post queue (a re-signed, a c
 expired entry), edits, deletes, name availability and `/sync-status`.
 
 ```bash
-HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:v-l2-c7f79db4 \
+HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:pin-v-l2-c7f79db4@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459 \
 HAF_SRC_DIR=~/src/hive/haf L2_FRAMEWORK_DIR=~/src/hive/l2_framework \
 LITE_ACCOUNT_DIR=~/src/hive/lite_account LITE_POSTS_DIR=~/src/hive/lite_posts \
 REPUTATION_TRACKER_DIR=~/src/hive/reputation_tracker \
