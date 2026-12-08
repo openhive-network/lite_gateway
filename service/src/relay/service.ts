@@ -5,13 +5,15 @@ import type { L2Envelope } from '../chain/hive';
 import type { GateKey, GatewayConfig } from '../config';
 import type { Db } from '../db/client';
 import { claimGateway, releaseGateway, type PostKind } from '../db/gateways';
-import { l1AccountExists, liteNameExists } from '../db/haf';
+import { bridgedPostIndexed, l1AccountExists, liteNameExists } from '../db/haf';
 import { consumeQuota, markRegistered, refundQuota, touchIdentity, type IdentityState } from '../db/identities';
 import { findPost, markDeleted, markEdited, recordPost, type DeleteMode, type PostRow } from '../db/posts';
+import type { RelayedDigest } from '../db/relayed-digests';
 import { fail, GatewayError, shortErrorMessage } from '../errors';
 import type { Logger } from '../logger';
 import type { RelayDeleteRequest, RelayEditRequest, RelayNewRequest } from '../schema';
 import { requireAuthority } from './authority';
+import { recordRelayed, relayedDigest, releaseDigests, requireNotRelayed } from './replay';
 import { signedGateAccount, validateEdit, validateNew, validateRetract, validateTombstoneAttest } from './validate';
 
 export type RelayDeps = {
@@ -103,17 +105,68 @@ export async function requireCaptcha(deps: RelayDeps, req: RelayNewRequest, ip: 
   }
 }
 
-/** A new post that passed every check that costs nothing: bound to its gate, validated, its author allowed. */
-export type AdmittedNew = { gate: GateKey; kind: PostKind; did: string; permlink: string; signer: string };
+/**
+ * A new post that passed every check that writes nothing: bound to its gate, validated, its
+ * signer allowed, its permlink free. `indexed`: lite_account knows the attester; `digest`: the
+ * attestation's replay-store key.
+ */
+export type AdmittedNew = {
+  gate: GateKey;
+  kind: PostKind;
+  did: string;
+  permlink: string;
+  signer: string;
+  indexed: boolean;
+  digest: RelayedDigest;
+};
+
+/** Whether the gate's comment exists on chain, and which source said so (undefined: it does not). */
+async function chainComment(
+  deps: RelayDeps,
+  gate: string,
+  permlink: string
+): Promise<'lite_posts' | 'hived' | undefined> {
+  // lite_posts answers without a round trip when it indexed the comment, but it indexes only
+  // marker-carrying gate comments (and lags head), so only hived can say the permlink is free.
+  if (await bridgedPostIndexed(deps.db, gate, permlink)) return 'lite_posts';
+  let exists: boolean;
+  try {
+    exists = await deps.broadcaster.commentExists(gate, permlink);
+  } catch (error) {
+    deps.log.error({ err: error, gate, permlink }, 'hived did not answer find_comments');
+    return fail('relay_unavailable', 'cannot check the permlink against hived; retry shortly');
+  }
+  return exists ? 'hived' : undefined;
+}
 
 /**
- * The checks of a new root post or reply before quota and slot: the gate it is bound to,
- * the root/reply shape, the package's validation, the attestation signer's authority (an
- * existing account's posting authority; a first post's register_tx is the authority the
- * package already checked), ban and registration policy. The CAPTCHA (requireCaptcha) is
- * separate: a queued post passed it when it was queued.
+ * A new post may only create its permlink: hived applies a comment_operation on an existing
+ * (author, permlink) with the same parent as an edit, whoever's attestation travels with it.
+ * Any post this gateway booked there refuses it (a live post of the same lite account is
+ * edited through /edit; a deleted one stays retired, so a replayed attestation cannot bring it
+ * back), and so does any comment of the gate on chain.
  */
-export async function admitNew(deps: RelayDeps, req: RelayNewRequest, kind: PostKind): Promise<AdmittedNew> {
+async function requireFreePermlink(deps: RelayDeps, gate: string, did: string, permlink: string): Promise<void> {
+  const where = `@${gate}/${permlink}`;
+  const post = await findPost(deps.db, gate, permlink);
+  if (post?.deleted_at) fail('permlink_taken', `${where} was deleted; a new post needs a new permlink`);
+  if (post?.did === did) fail('permlink_taken', `${where} is already this account's post; change it with /edit`);
+  if (post) fail('permlink_taken', `${where} belongs to another lite account`);
+  const source = await chainComment(deps, gate, permlink);
+  if (source) {
+    deps.log.info({ gate, permlink, source }, 'new post refused: the permlink is a comment on chain');
+    fail('permlink_taken', `${where} is an existing comment`);
+  }
+}
+
+/**
+ * The checks of a new root post or reply that write nothing: the gate it is bound to, the
+ * root/reply shape, the package's validation, the attestation signer's authority (an existing
+ * account's posting authority; a first post's register_tx is the authority the package already
+ * checked) and the permlink's ownership. Whether the attestation was relayed before is the
+ * caller's check (admitNew, or the queue's dequeue of the queued attestation).
+ */
+export async function admitPost(deps: RelayDeps, req: RelayNewRequest, kind: PostKind): Promise<AdmittedNew> {
   const gate = gateFor(deps, signedGateAccount(req.attest_tx));
   if (kind === 'root' && req.comment.parent_author !== '')
     fail('invalid_request', 'a root post has an empty parent_author');
@@ -122,16 +175,44 @@ export async function admitNew(deps: RelayDeps, req: RelayNewRequest, kind: Post
   const did = liteDid(req.attester);
   const indexed = await liteNameExists(deps.db, req.attester);
   if (indexed && !req.register_tx) await requireAuthority(deps, did, [validated.signer], ['posting']);
-  const identity = await requireNotBanned(deps, did);
-  await checkRegistration(deps, req, identity, indexed);
-  return { gate, kind, did, permlink: validated.permlink, signer: validated.signer };
+  await requireFreePermlink(deps, gate.account, did, validated.permlink);
+  const digest = relayedDigest(req.attest_tx, deps.cfg.chainId);
+  return { gate, kind, did, permlink: validated.permlink, signer: validated.signer, indexed, digest };
 }
 
-/** Count the post against its identity's daily quota (refund with refundQuota when it does not go out). */
-export async function consumeNewQuota(deps: RelayDeps, did: string, kind: PostKind): Promise<void> {
-  const limit = kind === 'root' ? deps.cfg.quota.rootPerDay : deps.cfg.quota.repliesPerDay;
-  if (!(await consumeQuota(deps.db, did, kind, limit)))
-    fail('quota_exceeded', `daily ${kind} quota of ${limit} reached`);
+/** admitPost, and an attestation relayed before is replayed. The CAPTCHA (requireCaptcha) comes next. */
+export async function admitNew(deps: RelayDeps, req: RelayNewRequest, kind: PostKind): Promise<AdmittedNew> {
+  const admitted = await admitPost(deps, req, kind);
+  await requireNotRelayed(deps.db, [admitted.digest]);
+  return admitted;
+}
+
+/** Ban and registration policy: the first step that writes (the identity row). */
+export async function requirePolicy(deps: RelayDeps, req: RelayNewRequest, a: AdmittedNew): Promise<void> {
+  const identity = await requireNotBanned(deps, a.did);
+  await checkRegistration(deps, req, identity, a.indexed);
+}
+
+/**
+ * Charge the post, in one transaction: its attestation is recorded as relayed (replayed if a
+ * concurrent request recorded it first) and counted against its identity's daily quota. Give
+ * both back with refundNew when it does not go out.
+ */
+export async function chargeNew(deps: RelayDeps, a: AdmittedNew): Promise<void> {
+  const limit = a.kind === 'root' ? deps.cfg.quota.rootPerDay : deps.cfg.quota.repliesPerDay;
+  await deps.db.withTransaction(async (tx) => {
+    await recordRelayed(tx, [a.digest]);
+    if (!(await consumeQuota(tx, a.did, a.kind, limit)))
+      fail('quota_exceeded', `daily ${a.kind} quota of ${limit} reached`);
+  });
+}
+
+/** Give back what chargeNew took. */
+export async function refundNew(deps: RelayDeps, a: AdmittedNew): Promise<void> {
+  await deps.db.withTransaction(async (tx) => {
+    await refundQuota(tx, a.did, a.kind);
+    await releaseDigests(tx, [a.digest]);
+  });
 }
 
 /**
@@ -184,7 +265,7 @@ export async function recordNew(
   return { ok: true, trx_id: trxId, l1_author: a.gate.account, permlink: a.permlink };
 }
 
-/** Broadcast and record a post whose quota and slot are taken; a failed broadcast refunds the quota. */
+/** Broadcast and record a post whose charge and slot are taken; a failed broadcast refunds the charge. */
 export async function relayClaimed(
   deps: RelayDeps,
   a: AdmittedNew,
@@ -195,25 +276,44 @@ export async function relayClaimed(
   try {
     trxId = await broadcastNew(deps, a, req, previous);
   } catch (error) {
-    await refundQuota(deps.db, a.did, a.kind);
+    await refundNew(deps, a);
     throw error;
   }
   return recordNew(deps, a, req, trxId);
 }
 
-/** A new root post or reply through the gate the client signed for (root posts: see relayRootPost). */
+/**
+ * A new root post or reply through the gate the client signed for (root posts: see
+ * relayRootPost). The checks that write nothing come first, then the CAPTCHA, then the policy
+ * (the identity row), then the charge and the gate slot.
+ */
 export async function relayNew(deps: RelayDeps, req: RelayNewRequest, kind: PostKind, ip: string): Promise<RelayOk> {
   const admitted = await admitNew(deps, req, kind);
   await requireCaptcha(deps, req, ip);
-  await consumeNewQuota(deps, admitted.did, kind);
+  await requirePolicy(deps, req, admitted);
+  await chargeNew(deps, admitted);
   let previous: Date | null;
   try {
     previous = await claimWithWait(deps, admitted.gate.account, kind);
   } catch (error) {
-    await refundQuota(deps.db, admitted.did, kind);
+    await refundNew(deps, admitted);
     throw error;
   }
   return relayClaimed(deps, admitted, req, previous);
+}
+
+/**
+ * Record an edit's or delete's L2 transactions as relayed (replayed if one was recorded
+ * meanwhile), then take the gate's reply slot; a slot not taken gives the digests back.
+ */
+async function claimRelayed(deps: RelayDeps, gate: string, digests: RelayedDigest[]): Promise<Date | null> {
+  await deps.db.withTransaction((tx) => recordRelayed(tx, digests));
+  try {
+    return await claimWithWait(deps, gate, 'reply');
+  } catch (error) {
+    await releaseDigests(deps.db, digests);
+    throw error;
+  }
 }
 
 async function ownedPost(deps: RelayDeps, did: string, l1Author: string, permlink: string): Promise<PostRow> {
@@ -228,7 +328,8 @@ async function ownedPost(deps: RelayDeps, did: string, l1Author: string, permlin
  * attestation; lite_posts treats it as a new version that is current once attested.
  * LITE_GATEWAY_ENABLE_EDITS=false turns edits and deletes off. The attestation must satisfy
  * the requesting lite account's posting authority (auth_failed) before its ownership of the
- * post is checked (not_owner); the key that attested the post does not matter.
+ * post is checked (not_owner); the key that attested the post does not matter. An attestation
+ * relayed before is replayed: re-sent, it would roll a later edit back.
  */
 export async function relayEdit(deps: RelayDeps, req: RelayEditRequest, _ip: string): Promise<RelayOk> {
   if (!deps.cfg.enableEdits) fail('edits_disabled', 'edits are disabled on this gateway');
@@ -236,13 +337,15 @@ export async function relayEdit(deps: RelayDeps, req: RelayEditRequest, _ip: str
   const did = liteDid(req.attester);
   const validated = validateEdit(req, deps.cfg);
   await requireAuthority(deps, did, [validated.signer], ['posting']);
+  const digests = [relayedDigest(req.attest_tx, deps.cfg.chainId)];
+  await requireNotRelayed(deps.db, digests);
   const post = await ownedPost(deps, did, gate.account, req.permlink);
   if (post.kind === 'root' && req.comment.parent_author !== '')
     fail('invalid_request', 'a root post has an empty parent_author');
   await requireNotBanned(deps, did);
 
   // Edits are not new root posts for hived: only the reply interval / custom_json budget applies.
-  const previous = await claimWithWait(deps, gate.account, 'reply');
+  const previous = await claimRelayed(deps, gate.account, digests);
   let trxId: string;
   try {
     trxId = await deps.broadcaster.bridgedComment(
@@ -252,6 +355,7 @@ export async function relayEdit(deps: RelayDeps, req: RelayEditRequest, _ip: str
     );
   } catch (error) {
     await releaseGateway(deps.db, gate.account, 'reply', previous);
+    await releaseDigests(deps.db, digests);
     deps.log.error({ err: error, did, gate: gate.account, permlink: req.permlink }, 'bridged edit broadcast failed');
     throw broadcastError(error);
   }
@@ -307,7 +411,8 @@ async function deleteOrTombstone(
  * (without it the tombstone is gate content the lite account never attested). Posts relayed
  * before the gateway recorded parents cannot be tombstoned; their refusal is surfaced. The
  * retraction and the tombstone attestation must each satisfy the lite account's posting
- * authority, by any of its keys.
+ * authority, by any of its keys. A retraction relayed before is replayed (checked before the
+ * ownership, which a delete that went out has ended).
  */
 export async function relayDelete(deps: RelayDeps, req: RelayDeleteRequest, _ip: string): Promise<RelayDeleted> {
   if (!deps.cfg.enableEdits) fail('edits_disabled', 'deletes are disabled on this gateway');
@@ -315,6 +420,8 @@ export async function relayDelete(deps: RelayDeps, req: RelayDeleteRequest, _ip:
   const did = liteDid(req.attester);
   const signer = validateRetract(req, deps.cfg);
   await requireAuthority(deps, did, [signer], ['posting']);
+  const retract = relayedDigest(req.retract_tx, deps.cfg.chainId);
+  await requireNotRelayed(deps.db, [retract]);
   const post = await ownedPost(deps, did, gate.account, req.permlink);
   // Without a recorded parent there is no tombstone, so tombstone_attest_tx goes unused.
   const tombstone = tombstoneFor(post);
@@ -322,13 +429,18 @@ export async function relayDelete(deps: RelayDeps, req: RelayDeleteRequest, _ip:
   if (tombstoneSigner) await requireAuthority(deps, did, [tombstoneSigner], ['posting']);
   await requireNotBanned(deps, did);
 
+  const digests =
+    tombstoneSigner && req.tombstone_attest_tx
+      ? [retract, relayedDigest(req.tombstone_attest_tx, deps.cfg.chainId)]
+      : [retract];
   // One reply slot covers the whole delete: a refused delete_comment never reached a block.
-  const previous = await claimWithWait(deps, gate.account, 'reply');
+  const previous = await claimRelayed(deps, gate.account, digests);
   let result: { trxId: string; mode: DeleteMode };
   try {
     result = await deleteOrTombstone(deps, gate, req, post, tombstone);
   } catch (error) {
     await releaseGateway(deps.db, gate.account, 'reply', previous);
+    await releaseDigests(deps.db, digests);
     deps.log.error({ err: error, did, gate: gate.account, permlink: req.permlink }, 'bridged delete broadcast failed');
     throw broadcastError(error);
   }

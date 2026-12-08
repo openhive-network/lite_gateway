@@ -18,7 +18,7 @@ import { loadConfig } from '../src/config';
 import type { Db, Queryable } from '../src/db/client';
 import { createGraduationPolicy } from '../src/graduation/policies';
 import { TreasuryMonitor } from '../src/treasury/pass';
-import { FakeAuthorities, FakeL1, l1Account, withGraduation } from './fakes';
+import { FakeAuthorities, FakeL1, FakeRelayedDigests, l1Account, withGraduation } from './fakes';
 
 const CREATOR = 'creator';
 const CREATOR_WIF = generateKeyPair().wif;
@@ -62,8 +62,12 @@ class FakeGraduationDb implements Db {
     this.rewards.set(identity.name, { gate1: rewardsHbd });
   }
 
+  readonly relayed = new FakeRelayedDigests();
+
   query = async <R>(text: string, params: unknown[] = []): Promise<R[]> => {
     const rows = (r: unknown[]): R[] => (isRows<R>(r) ? r : []);
+    const replay = this.relayed.answer(text, params);
+    if (replay) return rows(replay);
     const name = String(params[0]);
     const resolved = this.authorities.answer(text, params);
     if (resolved) return rows(resolved);
@@ -122,7 +126,8 @@ async function graduationApp(env: Record<string, string> = {}, linkFails = false
       if (linkFails) throw new Error('could not reach hived');
       relayed.push({ gate: gate.account, app, json });
       return `link-trx-${relayed.length}`;
-    }
+    },
+    commentExists: async () => false
   };
   const deps = withGraduation(
     {
@@ -142,13 +147,18 @@ async function graduationApp(env: Record<string, string> = {}, linkFails = false
 const ALICE: LiteIdentity = { ...createLiteIdentity('alice'), registered: true };
 const BOB: LiteIdentity = { ...createLiteIdentity('bob'), registered: true };
 
+let nonces = 0;
+
+/** A fresh link transaction each call (its own nonce), as a client re-signing a retry sends. */
 function linkTx(account = 'alice', identity = ALICE): L2Transaction {
+  nonces += 1;
   return signL2Operations(
     [linkOp(identity.name, account)],
     identity.postingWif,
     'lite_account',
     l2Expiration(10),
-    MAINNET_CHAIN_ID
+    MAINNET_CHAIN_ID,
+    String(nonces)
   );
 }
 
@@ -322,6 +332,22 @@ describe('POST /graduate', () => {
     expect(res.statusCode, res.body).to.equal(202);
     expect(res.json()).to.include({ account: 'alice', create_trx_id: 'l1-trx-1', link_trx_id: null, path: 'paid' });
     expect(l1.opNames()).to.deep.equal(['account_create_operation', 'custom_json_operation']);
+    expect(db.relayed.digests.size).to.equal(0); // the client relays the same link through /l2
+    await app.close();
+  });
+
+  it('answers 409 replayed for a link it relayed, before creating anything', async () => {
+    const { app, db, l1, relayed } = await graduationApp();
+    db.register(ALICE, '3.000');
+    const tx = linkTx();
+    expect((await postGraduate(app, { tx, keys: KEYS })).statusCode).to.equal(202);
+    expect(db.relayed.digests.size).to.equal(1);
+    const again = await postGraduate(app, { tx, keys: KEYS });
+    expect(again.statusCode).to.equal(409);
+    expect(again.json()).to.include({ code: 'replayed' });
+    expect(db.attempts).to.have.length(1);
+    expect(l1.opNames()).to.deep.equal(['account_create_operation', 'custom_json_operation']);
+    expect(relayed).to.have.length(1);
     await app.close();
   });
 

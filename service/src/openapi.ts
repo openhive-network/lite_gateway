@@ -100,6 +100,7 @@ const relayError = {
         'bad_signature',
         'rate_limited',
         'permlink_taken',
+        'replayed',
         'broadcast_failed',
         'relay_unavailable',
         'pool_busy',
@@ -302,7 +303,7 @@ const errorResponses = {
     content: { 'application/json': { schema: ref('RelayError') } }
   },
   '409': {
-    description: 'wrong gateway account, name or permlink taken',
+    description: 'wrong gateway account, name or permlink taken, or replayed (the L2 transaction was relayed before)',
     content: { 'application/json': { schema: ref('RelayError') } }
   },
   '429': {
@@ -334,18 +335,29 @@ const relayResponses = {
 
 const jsonBody = (schema: string) => ({ required: true, content: { 'application/json': { schema: ref(schema) } } });
 
+/** How every relay route treats a lite-signed transaction it relayed before. */
+const REPLAY_RULE =
+  'A signed L2 transaction is relayed once: one whose digest (what its signatures cover) this gateway relayed before ' +
+  'is refused with 409 replayed until its expiration, before anything is counted or broadcast; the nonce does not ' +
+  'protect against replay, it only makes two otherwise identical transactions differ. A relay that did not go out ' +
+  '(a failed broadcast) does not count, so the same transaction may be sent again.';
+
 /** How every relay route decides that signatures satisfy a lite account's authority. */
 const AUTHORITY_RULE =
   "An authority is checked as the chain apps check it (l2_framework's l2.resolve_authority as of lite_account's head " +
   'block): the weights of the signing key members against the threshold, key members whose expires has passed not ' +
   'counting, an account member counting when its own authority of the same role is satisfied (at most 4 levels deep). ' +
-  'Every shortfall is auth_failed, checked before anything is broadcast or counted.';
+  'Every shortfall is auth_failed, checked before anything is broadcast or counted. ' +
+  REPLAY_RULE;
 
 const NEW_POST_DESCRIPTION =
   'Validates the L2 transactions (attest_post signed by the lite posting key over the exact content; an unsigned ' +
   "register_account on the first post), checks that an existing account's attest_post signers satisfy its posting " +
   'authority (auth_failed) and answers relay_unavailable + retry_after_s for an account registered moments ago that ' +
-  "lite_account has not indexed yet; then checks the identity's daily quota and the gate account's posting interval, " +
+  'lite_account has not indexed yet. The permlink must be free: one this gateway booked (live, whoever owns it -- the ' +
+  'owner edits through /edit -- or deleted) or any comment of the gate account on chain is permlink_taken (hived ' +
+  'would apply the comment as an edit). Then the replay store, the CAPTCHA of a first post, ban and registration ' +
+  "policy (the first step that writes: the identity row), the identity's daily quota and the gate account's posting interval; " +
   'then broadcasts comment + custom_jsons as one L1 transaction signed by the gate account named in attest_post.l1_author. ' +
   "That account must be one of this gateway's (GET /gates/next tells the client which to sign for). " +
   AUTHORITY_RULE;
@@ -539,7 +551,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a lite-signed L2 transaction (e.g. lite_social ops)',
           description:
-            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, an authority of that lite account (auth_failed): posting for a social operation and a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate. " +
+            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, an authority of that lite account (auth_failed): posting for a social operation and a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). The same tx sent again is replayed (409), checked before the per-DID windows, which it does not count against. " +
             AUTHORITY_RULE,
           requestBody: jsonBody('L2RelayRequest'),
           responses: {

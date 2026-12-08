@@ -12,9 +12,11 @@ import {
   type GraduationPath
 } from '../db/graduations';
 import { liteLinkedAccount, liteNameExists } from '../db/haf';
+import type { RelayedDigest } from '../db/relayed-digests';
 import { fail, GatewayError, shortErrorMessage } from '../errors';
 import { requireSignerAuthority } from '../relay/authority';
 import { broadcastL2 } from '../relay/l2';
+import { recordRelayed, releaseDigests, requireNotRelayed } from '../relay/replay';
 import { requireNotBanned, type RelayDeps } from '../relay/service';
 import { validateGraduationLink, type ValidatedLink } from '../relay/validate';
 import type { GraduateRequest } from '../schema';
@@ -99,9 +101,18 @@ function broadcastFailure(error: unknown): GatewayError {
   );
 }
 
-/** The checks that cost nothing: who signed, whether the DID may graduate, whether the name is free. */
-async function admit(deps: GraduationDeps, v: ValidatedLink): Promise<void> {
+/** The link transaction's replay-store key. */
+function linkDigest(req: GraduateRequest, v: ValidatedLink): RelayedDigest {
+  return { digest: v.digest, app: req.tx.app, expiration: req.tx.expiration };
+}
+
+/**
+ * The checks that cost nothing: who signed, whether the link was relayed before, whether the
+ * DID may graduate, whether the name is free.
+ */
+async function admit(deps: GraduationDeps, v: ValidatedLink, link: RelayedDigest): Promise<void> {
   await requireSignerAuthority(deps, v);
+  await requireNotRelayed(deps.db, [link]);
   await requireNotBanned(deps, v.did);
   const linked = await liteLinkedAccount(deps.db, v.name);
   if (linked !== undefined) fail('not_eligible', `${v.name} already graduated to ${linked}`);
@@ -129,6 +140,21 @@ async function creatorPath(
 }
 
 /**
+ * Relay the link through a gate, recorded in the replay store first (replayed if it was
+ * relayed meanwhile) and given back when the broadcast fails, so the client can relay the same
+ * transaction through /l2.
+ */
+async function relayLink(deps: GraduationDeps, raw: Record<string, unknown>, link: RelayedDigest): Promise<string> {
+  await recordRelayed(deps.db, [link]);
+  try {
+    return (await broadcastL2(deps, deps.cfg.apps.account, raw)).trxId;
+  } catch (error) {
+    await releaseDigests(deps.db, [link]);
+    throw error;
+  }
+}
+
+/**
  * POST /graduate: validate the link transaction as /l2 does, check the policy, the name, the
  * DID's hourly attempt and the daily cap, then create the account (claimed credit first, paid
  * otherwise), delegate RC to it and relay the link through a gate. Nothing is broadcast unless
@@ -146,7 +172,8 @@ export async function graduate(
   if (!creator || !graduationAvailable(cfg)) fail('graduation_disabled', 'this gateway does not graduate accounts');
   const v = validateGraduationLink(req.tx, raw, cfg);
   const keys = accountKeys(req, l1.addressPrefix);
-  await admit(deps, v);
+  const link = linkDigest(req, v);
+  await admit(deps, v, link);
   const existing = await l1.accounts([v.account, creator.account]);
   if (existing.has(v.account)) fail('name_taken', `${v.account} is an existing Hive account`);
 
@@ -193,7 +220,7 @@ export async function graduate(
 
   let linkTrxId: string | null = null;
   try {
-    linkTrxId = (await broadcastL2(deps, cfg.apps.account, raw)).trxId;
+    linkTrxId = await relayLink(deps, raw, link);
   } catch (error) {
     log.error(
       { err: error, did: v.did, account: v.account },

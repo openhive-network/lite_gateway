@@ -26,7 +26,7 @@ import type { Db, Queryable } from '../src/db/client';
 import type { LiteAuthorityMemberRow } from '../src/db/haf';
 import type { RelayDeps } from '../src/relay/service';
 import { TreasuryMonitor } from '../src/treasury/pass';
-import { FakeAuthorities, withGraduation } from './fakes';
+import { FakeAuthorities, FakeRelayedDigests, withGraduation } from './fakes';
 
 const GATE_WIF = generateKeyPair().wif;
 const cfg = loadConfig({
@@ -69,8 +69,12 @@ class FakeL2Db implements Db {
     this.authorities.register(identity);
   }
 
+  readonly relayed = new FakeRelayedDigests();
+
   query = async <R>(text: string, params: unknown[] = []): Promise<R[]> => {
     const rows = (r: unknown[]): R[] => (isRows<R>(r) ? r : []);
+    const replay = this.relayed.answer(text, params);
+    if (replay) return rows(replay);
     const resolved = this.authorities.answer(text, params);
     if (resolved) return rows(resolved);
     if (text.includes('lite_account.authority_view')) return rows(this.views.get(String(params[0])) ?? []);
@@ -128,7 +132,8 @@ async function l2App(failWith?: Error) {
       if (failWith) throw failWith;
       broadcasts.push({ gate: gate.account, app, json });
       return `trx-${broadcasts.length}`;
-    }
+    },
+    commentExists: async () => false
   };
   const deps: RelayDeps = {
     cfg,
@@ -146,8 +151,12 @@ async function l2App(failWith?: Error) {
 const ALICE: LiteIdentity = { ...createLiteIdentity('alice'), registered: true };
 const BOB = 'did:lite:bob';
 
+let nonces = 0;
+
+/** A fresh transaction each call (its own nonce): the same operations signed twice in one second differ. */
 function signed(ops: L2Operation[], identity = ALICE, app = 'lite_social'): L2Transaction {
-  return signL2Operations(ops, identity.postingWif, app, l2Expiration(10), MAINNET_CHAIN_ID);
+  nonces += 1;
+  return signL2Operations(ops, identity.postingWif, app, l2Expiration(10), MAINNET_CHAIN_ID, String(nonces));
 }
 
 const follow = (actor = `did:lite:${ALICE.name}`) => buildSocialOp('follow', { actor, following: BOB });
@@ -198,13 +207,30 @@ describe('POST /l2', () => {
     await app.close();
   });
 
-  it('relays the same transaction again: replay is for the app’s receipts to refuse', async () => {
+  it('answers 409 replayed for a transaction it relayed, broadcasting and counting nothing', async () => {
     const { app, db, broadcasts } = await l2App();
     db.register(ALICE);
     const tx = signed([follow()]);
     expect((await post(app, { tx })).statusCode).to.equal(202);
+    const again = await post(app, { tx });
+    expect(again.statusCode).to.equal(409);
+    expect(again.json()).to.include({ code: 'replayed' });
+    expect(broadcasts.map((b) => b.json)).to.deep.equal([JSON.stringify(tx)]);
+    expect(db.relays).to.have.length(1);
+    // the same operations re-signed (another nonce) are a new transaction
+    expect((await post(app, { tx: signed([follow()]) })).statusCode).to.equal(202);
+    await app.close();
+  });
+
+  it('answers replayed, not rate_limited, for a replay at a full window, its budget untouched', async () => {
+    const { app, db } = await l2App();
+    db.register(ALICE);
+    const tx = signed([follow()]);
     expect((await post(app, { tx })).statusCode).to.equal(202);
-    expect(broadcasts.map((b) => b.json)).to.deep.equal([JSON.stringify(tx), JSON.stringify(tx)]);
+    for (let i = 0; i < 2; i += 1) expect((await post(app, { tx: signed([follow()]) })).statusCode).to.equal(202);
+    const again = await post(app, { tx });
+    expect(again.json()).to.include({ code: 'replayed' });
+    expect(db.relays).to.have.length(3);
     await app.close();
   });
 
@@ -300,6 +326,7 @@ describe('POST /l2', () => {
     expect(res.json()).to.include({ code: 'broadcast_failed', message: 'missing required posting authority' });
     expect(db.released).to.equal(true);
     expect(db.relays).to.have.length(0);
+    expect(db.relayed.digests.size).to.equal(0); // the client may send the same transaction again
     await app.close();
   });
 
@@ -322,8 +349,14 @@ describe('POST /l2', () => {
 
 describe('POST /l2 lite_account.update_authority', () => {
   const update = (role: string, authority: Authority, name = ALICE.name) => updateAuthorityOp(name, role, authority);
-  const signedBy = (ops: L2Operation[], wifs: string[]) =>
-    signL2Transaction(l2SignedFields('lite_account', ops, l2Expiration(10)), MAINNET_CHAIN_ID, wifs);
+  const signedBy = (ops: L2Operation[], wifs: string[]) => {
+    nonces += 1;
+    return signL2Transaction(
+      l2SignedFields('lite_account', ops, l2Expiration(10), String(nonces)),
+      MAINNET_CHAIN_ID,
+      wifs
+    );
+  };
   const root = generateKeyPair();
 
   it('relays an owner-signed owner edit for did:lite:<args.name> against the authority window', async () => {

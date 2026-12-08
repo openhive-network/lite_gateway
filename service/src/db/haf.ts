@@ -100,6 +100,19 @@ export async function indexedGate(db: Queryable, account: string): Promise<Index
 }
 
 /**
+ * Whether lite_posts indexed (`l1_author`, `permlink`) as a bridged comment (lite_posts.bridge_posts,
+ * deleted or not). It indexes only the gate comments that carried a bridge marker after the
+ * gate registered, so a missing row does not mean the gate has no such comment.
+ */
+export async function bridgedPostIndexed(db: Queryable, l1Author: string, permlink: string): Promise<boolean> {
+  const rows = await db.query(`SELECT 1 FROM lite_posts.bridge_posts WHERE l1_author = $1 AND permlink = $2`, [
+    l1Author,
+    permlink
+  ]);
+  return rows.length > 0;
+}
+
+/**
  * Whether lite_posts.bridge_gates has a `gateway_url` column (lite_posts indexes the URL of
  * `register_gate`); undefined when the table itself is missing.
  */

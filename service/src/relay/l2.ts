@@ -4,6 +4,7 @@ import { completeL2Relay, dropL2Relay, takeL2RelaySlot, type L2RelayBudget } fro
 import { fail, GatewayError, shortErrorMessage } from '../errors';
 import type { L2RelayRequest } from '../schema';
 import { requireSignerAuthority } from './authority';
+import { failReplayed, releaseDigests, requireNotRelayed } from './replay';
 import { claimWithWait, requireNotBanned, type RelayDeps } from './service';
 import { validateL2Relay } from './validate';
 
@@ -42,8 +43,9 @@ export async function broadcastL2(
 
 /**
  * Relay a lite-signed L2 transaction: validated, its signers checked against the actor's
- * authorities before anything is spent, counted against the actor's window (authority edits
- * have their own), then broadcast through a gate (broadcastL2). `raw` is the transaction as received;
+ * authorities and the replay store (a transaction is relayed once: replayed) before anything
+ * is spent, counted against the actor's window (authority edits have their own) together with
+ * its digest, then broadcast through a gate (broadcastL2). `raw` is the transaction as received;
  * its JSON text is the custom_json `json`, and the signatures cover the JCS form of that same
  * value, which is what the L2 apps recompute.
  */
@@ -52,12 +54,15 @@ export async function relayL2(deps: RelayDeps, req: L2RelayRequest, raw: Record<
   const app = req.tx.app;
   const v = validateL2Relay(req.tx, raw, cfg);
   await requireSignerAuthority(deps, v);
+  const digest = { digest: v.digest, app, expiration: req.tx.expiration };
+  await requireNotRelayed(db, [digest]);
   await requireNotBanned(deps, v.did);
 
   const budget: L2RelayBudget = v.authorityRoles.length > 0 ? 'authority' : 'l2';
   const limit = budget === 'authority' ? cfg.l2.authorityRate : cfg.l2.rate;
-  const slot = await takeL2RelaySlot(db, v.did, budget, app, v.methods, limit);
+  const slot = await takeL2RelaySlot(db, v.did, budget, app, v.methods, limit, digest);
   if (!slot.taken) {
+    if (slot.refusal === 'replayed') failReplayed();
     const what = budget === 'authority' ? 'authority edits' : 'relays';
     fail('rate_limited', `at most ${limit.max} ${what} per ${limit.windowMs / 1000} s`, slot.retryAfterS);
   }
@@ -66,6 +71,7 @@ export async function relayL2(deps: RelayDeps, req: L2RelayRequest, raw: Record<
     relayed = await broadcastL2(deps, app, raw);
   } catch (error) {
     await dropL2Relay(db, slot.id);
+    await releaseDigests(db, [digest]);
     if (error instanceof GatewayError) throw error;
     deps.log.error({ err: error, did: v.did, app }, 'L2 relay broadcast failed');
     const message = error instanceof Error ? error.message : 'broadcast failed';
