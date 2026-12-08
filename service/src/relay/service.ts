@@ -7,7 +7,16 @@ import type { Db } from '../db/client';
 import { claimGateway, releaseGateway, type PostKind } from '../db/gateways';
 import { bridgedPostIndexed, l1AccountExists, liteNameExists } from '../db/haf';
 import { consumeQuota, markRegistered, refundQuota, touchIdentity, type IdentityState } from '../db/identities';
-import { findPost, markDeleted, markEdited, recordPost, type DeleteMode, type PostRow } from '../db/posts';
+import {
+  bookPost,
+  dropBooking,
+  findPost,
+  markBroadcast,
+  markDeleted,
+  markEdited,
+  type DeleteMode,
+  type PostRow
+} from '../db/posts';
 import type { RelayedDigest } from '../db/relayed-digests';
 import { fail, GatewayError, shortErrorMessage } from '../errors';
 import type { Logger } from '../logger';
@@ -216,8 +225,10 @@ export async function refundNew(deps: RelayDeps, a: AdmittedNew): Promise<void> 
 }
 
 /**
- * Broadcast an admitted post through its claimed gate slot and return the trx id. On failure
- * the slot is given back and the mapped GatewayError thrown; the quota is the caller's.
+ * Book an admitted post's permlink, then broadcast it through its claimed gate slot and return
+ * the trx id. The permlink was free at admission, but the slot wait leaves time for another
+ * post to take it: such a post's booking refuses this one (permlink_taken). On either failure
+ * the slot is given back and nothing stays booked; the quota is the caller's.
  */
 export async function broadcastNew(
   deps: RelayDeps,
@@ -225,6 +236,24 @@ export async function broadcastNew(
   req: RelayNewRequest,
   previous: Date | null
 ): Promise<string> {
+  const booked = await bookPost(deps.db, {
+    l1Author: a.gate.account,
+    permlink: a.permlink,
+    did: a.did,
+    kind: a.kind,
+    pool: a.gate.pool,
+    parentAuthor: req.comment.parent_author,
+    parentPermlink: req.comment.parent_permlink,
+    attestSigner: a.signer
+  });
+  if (!booked) {
+    await releaseGateway(deps.db, a.gate.account, a.kind, previous);
+    deps.log.info(
+      { did: a.did, gate: a.gate.account, permlink: a.permlink },
+      'new post refused: permlink taken meanwhile'
+    );
+    fail('permlink_taken', `@${a.gate.account}/${a.permlink} was taken by another post meanwhile`);
+  }
   const l2 = req.register_tx ? [req.register_tx, req.attest_tx] : [req.attest_tx];
   try {
     return await deps.broadcaster.bridgedComment(
@@ -233,30 +262,21 @@ export async function broadcastNew(
       l2
     );
   } catch (error) {
+    await dropBooking(deps.db, a.gate.account, a.permlink);
     await releaseGateway(deps.db, a.gate.account, a.kind, previous);
     deps.log.error({ err: error, did: a.did, gate: a.gate.account, kind: a.kind }, 'bridged comment broadcast failed');
     throw broadcastError(error);
   }
 }
 
-/** Book a broadcast post (posts, registration) and answer its on-chain location. */
+/** Complete a broadcast post's booking (its trx id, the registration) and answer its on-chain location. */
 export async function recordNew(
   deps: RelayDeps,
   a: AdmittedNew,
   req: RelayNewRequest,
   trxId: string
 ): Promise<RelayOk> {
-  await recordPost(deps.db, {
-    l1Author: a.gate.account,
-    permlink: a.permlink,
-    did: a.did,
-    kind: a.kind,
-    pool: a.gate.pool,
-    parentAuthor: req.comment.parent_author,
-    parentPermlink: req.comment.parent_permlink,
-    attestSigner: a.signer,
-    trxId
-  });
+  await markBroadcast(deps.db, a.gate.account, a.permlink, trxId);
   if (req.register_tx) await markRegistered(deps.db, a.did, trxId);
   deps.log.info(
     { trxId, did: a.did, gate: a.gate.account, kind: a.kind, permlink: a.permlink },
@@ -265,7 +285,7 @@ export async function recordNew(
   return { ok: true, trx_id: trxId, l1_author: a.gate.account, permlink: a.permlink };
 }
 
-/** Broadcast and record a post whose charge and slot are taken; a failed broadcast refunds the charge. */
+/** Broadcast and record a post whose charge and slot are taken; a post not broadcast refunds the charge. */
 export async function relayClaimed(
   deps: RelayDeps,
   a: AdmittedNew,
@@ -319,6 +339,7 @@ async function claimRelayed(deps: RelayDeps, gate: string, digests: RelayedDiges
 async function ownedPost(deps: RelayDeps, did: string, l1Author: string, permlink: string): Promise<PostRow> {
   const post = await findPost(deps.db, l1Author, permlink);
   if (!post || post.deleted_at) fail('not_found', `no live bridged post at @${l1Author}/${permlink} from this gateway`);
+  if (post.trx_id === null) fail('not_found', `@${l1Author}/${permlink} is not broadcast yet`);
   if (post.did !== did) fail('not_owner', 'that post belongs to another lite account');
   return post;
 }

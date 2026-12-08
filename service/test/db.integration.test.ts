@@ -19,12 +19,13 @@ import { bridgeGatesIndexUrl, indexedGate } from '../src/db/haf';
 import { dropGraduation, markCreated, markFailed, markLinked, takeGraduationSlot } from '../src/db/graduations';
 import { consumeQuota, refundQuota, touchIdentity } from '../src/db/identities';
 import { completeL2Relay, dropL2Relay, takeL2RelaySlot } from '../src/db/l2-relays';
-import { findPost, markDeleted, markEdited, recordPost } from '../src/db/posts';
+import { bookPost, dropBooking, findPost, markBroadcast, markDeleted, markEdited } from '../src/db/posts';
 import { findRelayed, insertRelayed, releaseRelayed, type RelayedDigest } from '../src/db/relayed-digests';
 import { pruneEntries } from '../src/db/root-queue';
 import { GatewayError } from '../src/errors';
 import { cancelQueued, postQueued, queueStatus, relayRootPost, type RelayQueued } from '../src/relay/queue';
 import { readiness } from '../src/relay/readiness';
+import { relayedDigest } from '../src/relay/replay';
 import { relayNew, type RelayDeps, type RelayOk } from '../src/relay/service';
 import type { RelayNewRequest } from '../src/schema';
 import { GRADUATION_OFF } from './fakes';
@@ -129,7 +130,7 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     expect(await consumeQuota(db, did, 'reply', 0)).to.equal(false);
   });
 
-  it('records a post with its parent, follows edits and records how it was deleted', async () => {
+  it('books a post with its parent, records its broadcast, follows edits and records how it was deleted', async () => {
     const post = {
       l1Author: 'itest-gate-a',
       permlink: 're-itest-parent',
@@ -138,13 +139,21 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
       pool: 'itest',
       parentAuthor: 'alice',
       parentPermlink: 'hello',
-      attestSigner: 'STM1',
-      trxId: 't1'
+      attestSigner: 'STM1'
     };
-    await recordPost(db, post);
+    expect(await bookPost(db, post)).to.equal(true);
+    expect(await bookPost(db, { ...post, did: 'did:lite:itest-other' })).to.equal(false);
+    expect(await findPost(db, post.l1Author, post.permlink)).to.include({ did: post.did, trx_id: null });
+    await dropBooking(db, post.l1Author, post.permlink);
+    expect(await findPost(db, post.l1Author, post.permlink)).to.equal(undefined);
+
+    expect(await bookPost(db, post)).to.equal(true);
+    await markBroadcast(db, post.l1Author, post.permlink, 't1');
+    await dropBooking(db, post.l1Author, post.permlink); // a broadcast post is no longer a booking
     expect(await findPost(db, post.l1Author, post.permlink)).to.include({
       parent_author: 'alice',
       parent_permlink: 'hello',
+      trx_id: 't1',
       deleted_at: null,
       delete_mode: null
     });
@@ -531,6 +540,28 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     expect((await claimGateway(db, GATE, 'root', 300)).claimed).to.equal(false); // the post took the slot
   });
 
+  it('refuses a queued root whose permlink another post took meanwhile, broadcasting nothing', async () => {
+    const waiting = await queued('q1', 'Permlink taken while queued');
+    await freeSlot();
+    const ready = await queueStatus(deps(), waiting.queue_id);
+    expect(ready).to.include({ state: 'ready', gate_account: GATE });
+    const row = await db.query<{ permlink: string }>(
+      `SELECT permlink FROM lite_gateway.root_queue WHERE queue_id = $1`,
+      [waiting.queue_id]
+    );
+    const permlink = row[0]?.permlink ?? '';
+    const taker = { l1Author: GATE, permlink, did: 'did:lite:itest-q2', kind: 'root' as const, pool: POOL };
+    await bookPost(db, { ...taker, parentAuthor: '', parentPermlink: 'test', attestSigner: 'STM1' });
+    await markBroadcast(db, GATE, permlink, 'itest-trx-taker');
+    const broadcastBefore = trx;
+    await expect(postQueued(deps(), waiting.queue_id, {})).rejects.toMatchObject({ code: 'permlink_taken' });
+    expect(trx).to.equal(broadcastBefore);
+    expect(await findPost(db, GATE, permlink)).to.include({ did: 'did:lite:itest-q2', trx_id: 'itest-trx-taker' });
+    expect(await queueStatus(deps(), waiting.queue_id)).to.include({ state: 'ready' });
+    await cancelQueued(deps(), waiting.queue_id);
+    expect((await claimGateway(db, GATE, 'root', 300)).claimed).to.equal(true); // the refusal held no slot
+  });
+
   it('cancels from queued and from ready, refunding the quota and releasing the reservation', async () => {
     const waiting = await queued('q1', 'Cancelled while queued');
     expect(await rootPostsOf('q1')).to.equal(2);
@@ -722,6 +753,53 @@ describe.skipIf(!url)('new-post admission (integration)', () => {
         code: 'permlink_taken'
       });
     expect(broadcast).to.have.length(1);
+  });
+
+  it('broadcasts one of two concurrent new posts for one free permlink; the other is refunded', async (ctx) => {
+    if (!standIn) ctx.skip();
+    const permlink = 'itest-race';
+    const raced: string[] = [];
+    // Both requests pass admission (the hived lookup) before either takes the slot.
+    let arrived = 0;
+    let bothAdmitted: () => void = () => undefined;
+    const admittedTogether = new Promise<void>((resolve) => (bothAdmitted = resolve));
+    const racing: RelayDeps = {
+      ...deps(),
+      broadcaster: {
+        ...deps().broadcaster,
+        bridgedComment: async (_gate, c) => {
+          raced.push(c.attester);
+          return `itest-trx-race-${c.attester}`;
+        },
+        commentExists: async () => {
+          if ((arrived += 1) === 2) bothAdmitted();
+          await admittedTogether;
+          return false;
+        }
+      }
+    };
+    const requests = [
+      at(permlink, users.n1, { ...reply, body: 'n1' }),
+      at(permlink, users.n2, { ...reply, body: 'n2' })
+    ];
+    const repliesBefore = [await repliesOf('did:lite:itest-n1'), await repliesOf('did:lite:itest-n2')];
+    const outcomes = await Promise.all(requests.map((req) => refusal(relayNew(racing, req, 'reply', '127.0.0.1'))));
+
+    expect(raced).to.have.length(1);
+    const winner = raced[0] === users.n1.name ? 0 : 1;
+    const loser = 1 - winner;
+    expect(outcomes[winner]).to.equal(undefined);
+    expect(outcomes[loser]).to.be.instanceOf(GatewayError);
+    expect(outcomes[loser]).to.include({ code: 'permlink_taken' });
+    expect(await findPost(db, GATE, permlink)).to.include({
+      did: `did:lite:${raced[0]}`,
+      trx_id: `itest-trx-race-${raced[0]}`
+    });
+    const dids = ['did:lite:itest-n1', 'did:lite:itest-n2'];
+    expect(await repliesOf(dids[winner] ?? '')).to.equal((repliesBefore[winner] ?? 0) + 1);
+    expect(await repliesOf(dids[loser] ?? '')).to.equal(repliesBefore[loser] ?? 0);
+    const digests = requests.map((req) => relayedDigest(req.attest_tx, MAINNET_CHAIN_ID).digest);
+    expect(await findRelayed(db, digests)).to.deep.equal([digests[winner]]);
   });
 
   it('writes no identity row for a first post refused its CAPTCHA', async (ctx) => {
