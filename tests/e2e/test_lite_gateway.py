@@ -68,9 +68,11 @@ Scenarios:
                   active account-authority, votes on alice's, erin's and carol's bridged posts, then
                   both nodes restart 70 min ahead so they pay out (lite_posts.reward_totals). With
                   the threshold at the smallest total: frank (no rewards) is not eligible; invalid,
-                  L1-taken and lite-taken names are refused; alice graduates from the claimed credit
-                  (create_claimed_account, RC delegation, link applied: linked_account), a second
-                  attempt within the hour is rate_limited, erin hits the daily cap (1) and then, cap
+                  L1-taken and lite-taken names are refused; a posting-signed link is auth_failed on
+                  /graduate and on /l2; alice graduates from the claimed credit with the keys of her
+                  owner-signed link (create_claimed_account, RC delegation, link applied:
+                  linked_account), a second graduation names her account (not_eligible), erin hits the
+                  daily cap (1) and then, cap
                   raised, graduates paid (account_create: the creator lost exactly the fee); a
                   creator below one fee is creator_balance; the kill switch off and the treasury
                   off are graduation_disabled. None of the refusals broadcasts anything.
@@ -1120,6 +1122,12 @@ def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, ha
                                           (alice, "alice", "erin", "name_taken")):
         rc, refused = graduate(gw, identity, name, account)
         assert rc == 1 and refused["code"] == code, (account, refused)
+    # the link decides the new account's keys: the owner authority signs it, on /graduate and /l2
+    posting_link = tmp_path / "alice-posting-link.json"
+    rc, by_posting = graduate(gw, alice, "alice", "alice", "--sign-with", "posting", "--save-tx", str(posting_link))
+    assert rc == 1 and by_posting["code"] == "auth_failed", by_posting
+    rc, by_posting = gw.client("l2", "--tx", str(posting_link))
+    assert rc == 1 and by_posting["code"] == "auth_failed", by_posting
     assert attempts() == 0
 
     # ---- alice graduates from the claimed credit ----
@@ -1127,13 +1135,15 @@ def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, ha
     rc, done = graduate(gw, alice, "alice", "alice", "--save-tx", str(link_tx))
     assert rc == 0 and done["path"] == "claimed" and done["account"] == "alice", done
     assert done["link_trx_id"], done
+    keys = json.loads((tmp_path / "alice-l1-keys.json").read_text())
+    assert done["keys"] == {role: keys[role]["publicKey"] for role in ("owner", "active", "posting", "memo")}, done
+    # one account per DID: the second graduation names the first (linked, or created and not yet linked)
     rc, again = graduate(gw, alice, "alice", "alice-two")
-    assert rc == 1 and again["code"] == "rate_limited", again
+    assert rc == 1 and again["code"] == "not_eligible" and "already graduated to alice" in again["message"], again
     rc, capped = graduate(gw, erin, "erin", "erin")
     assert rc == 1 and capped["code"] == "daily_cap", capped
     settle(init_node, haf_node)
     alice_l1 = l1_existing(hive_api, "alice")
-    keys = json.loads((tmp_path / "alice-l1-keys.json").read_text())
     for role in ("owner", "active", "posting"):
         assert alice_l1[role]["key_auths"] == [[keys[role]["publicKey"], 1]], alice_l1
     assert alice_l1["memo_key"] == keys["memo"]["publicKey"], alice_l1

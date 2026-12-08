@@ -30,6 +30,7 @@
  *   node dist/client.mjs graduation    --gateway URL --name NAME
  *   node dist/client.mjs graduate      --gateway URL --identity FILE --name NAME --keys FILE
  *                                      [--account ACCOUNT] [--key-prefix STM] [--save-tx FILE] [--expiration-min M]
+ *                                      [--sign-with owner|posting|FILE]
  *
  * A root post whose gate slot is taken is queued by the gateway: `post` then prints the ticket
  * ({ code: 'queued', queue_id, due_at, state, position }) as one JSON line on stderr and waits
@@ -62,9 +63,10 @@
  * account_auths }) as given.
  *
  * `graduation` prints GET /names/NAME/graduation. `graduate` signs lite_account `link` { NAME,
- * --account (default NAME) } with the identity's posting key and POSTs it to /graduate with the
- * public keys of --keys, a { owner, active, posting, memo } file of { publicKey, wif } pairs
- * created on first use with --key-prefix (the chain's public-key prefix, STM on mainnet).
+ * --account (default NAME), keys } with the identity's owner key (--sign-with: its posting key
+ * or a FILE's instead) and POSTs it to /graduate; keys are the public keys of --keys, a
+ * { owner, active, posting, memo } file of { publicKey, wif } pairs created on first use with
+ * --key-prefix (the chain's public-key prefix, STM on mainnet).
  * --save-tx writes the signed link, which `l2 --tx` relays again when link_trx_id is null.
  *
  * `health` prints GET /health (also its 503 body) and exits 1 unless `status` is `ok`.
@@ -439,6 +441,15 @@ async function authority(gateway: string, name: string) {
   }
 }
 
+/** --sign-with owner|posting|FILE: the identity's owner or posting key, or the key in FILE. */
+function identityWif(identity: LiteIdentity, signWith: string): string {
+  return signWith === 'owner'
+    ? identity.ownerWif
+    : signWith === 'posting'
+      ? identity.postingWif
+      : loadKey(signWith).wif;
+}
+
 /** Build --action's update_authority from the current authority, sign it (--sign-with) and relay it. */
 async function authorityEdit(gateway: string, opts: Map<string, string>) {
   const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
@@ -447,8 +458,7 @@ async function authorityEdit(gateway: string, opts: Map<string, string>) {
   const action = need(opts, 'action');
   const tx = { app: info.apps.account, expiration: l2Expiration(10) };
   const signWith = opts.get('sign-with') ?? (action === 'remove-device' ? need(opts, 'key') : 'owner');
-  const wif =
-    signWith === 'owner' ? identity.ownerWif : signWith === 'posting' ? identity.postingWif : loadKey(signWith).wif;
+  const wif = identityWif(identity, signWith);
   const relay = (fields: L2SignedFields) =>
     postJson(
       `${gateway}/l2`,
@@ -510,29 +520,29 @@ async function graduation(gateway: string, name: string) {
   }
 }
 
-/** Sign the identity's link to --account and POST /graduate with the --keys public keys. */
+/** Sign the identity's link to --account with the --keys public keys (--sign-with) and POST /graduate. */
 async function graduateCommand(gateway: string, opts: Map<string, string>) {
   const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
   const info = infoSchema.parse(await getJson(`${gateway}/info`));
   const keys = loadAccountKeys(need(opts, 'keys'), opts.get('key-prefix') ?? 'STM');
   const account = opts.get('account') ?? identity.name;
-  const tx = signL2Operations(
-    [linkOp(identity.name, account)],
-    identity.postingWif,
-    info.apps.account,
-    l2Expiration(expirationMinutes(opts) ?? 10),
-    info.chain_id
-  );
-  const saveTo = opts.get('save-tx');
-  if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(tx));
   const publicKeys = {
     owner: keys.owner.publicKey,
     active: keys.active.publicKey,
     posting: keys.posting.publicKey,
     memo: keys.memo.publicKey
   };
+  const tx = signL2Operations(
+    [linkOp(identity.name, account, publicKeys)],
+    identityWif(identity, opts.get('sign-with') ?? 'owner'),
+    info.apps.account,
+    l2Expiration(expirationMinutes(opts) ?? 10),
+    info.chain_id
+  );
+  const saveTo = opts.get('save-tx');
+  if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(tx));
   try {
-    return await postGraduate(gateway, { tx, keys: publicKeys });
+    return await postGraduate(gateway, { tx });
   } catch (error) {
     return relayErrorBody(error);
   }

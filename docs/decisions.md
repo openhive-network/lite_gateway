@@ -156,6 +156,23 @@ Eric Frias, lite_gateway#34 (the overwrite and the replay fixed together, one re
   store, CAPTCHA, ban and registration (the identity row is the first write), quota with the
   digest, gate slot, broadcast.
 
+## The owner-signed link carries the graduated account's keys; one creation per DID (2026-12-08)
+
+Eric Frias, lite_gateway#35 with lite_account#18 (the chain app is the authority; the gateway
+produces the shape it accepts):
+
+- `link { name, account, keys: { owner, active, posting, memo } }` is signed by the lite
+  account's **owner** authority, on `/graduate` and on `/l2` alike (`relay/authority.ts`). A
+  device's posting key no longer decides the keys of the account the lite name moves to.
+- `POST /graduate` is `{ tx, client_id? }` only: the account is created with the keys of the
+  signed link and the 202 repeats them; a client reads the account back before reporting
+  success. Keys beside the link are refused, not ignored.
+- One creation per DID: a `lite_gateway.graduations` row whose creation went out
+  (`create_trx_id`, not failed) makes the next `POST /graduate` `not_eligible`, naming the
+  account (`account` in the error body) so the client relays the link through `/l2`. A refused
+  creation does not count. Proposed, not confirmed: refusing rather than relaying the link
+  alone.
+
 ## Still open
 
 - Tiered pools: modelled as several pools; promotion rules not written.

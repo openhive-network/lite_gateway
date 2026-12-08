@@ -1,6 +1,6 @@
 {
   "name": "@hiveio/lite-account",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Lite-account (L2) protocol primitives for Hive: JCS digest, secp256k1 device keys, L2 op builders, relay request builder and validator",
   "license": "MIT",
   "type": "module",

@@ -25,6 +25,11 @@ the gateway service and by frontends such as Denser:
   `enrollRoot` (owner = passkey root key + optional backup), `addDevice`, `renewDevice` and
   `removeDevice` (a device's posting key with `expires` / `meta`; removal is the sign-out shape
   the device key may sign alone).
+- `graduation`: `linkOp(name, account, keys)` (the lite_account `link` that carries the new L1
+  account's public keys; sign it with the lite account's owner key), `readGraduation` and
+  `graduate(gatewayUrl, { tx })`. The gateway creates the account with the keys of the signed
+  link and answers with them: compare them and read the account back
+  (`database_api.find_accounts`) before reporting success.
 - `tombstone`: the canonical content a gateway blank-edits a deleted comment to when L1 refuses
   `delete_comment`.
 
@@ -42,5 +47,11 @@ count, so the same transaction may be sent again after such an error.
 A new post's permlink must be free on the gate: a permlink the gate already used, by any lite
 account or none, answers `permlink_taken`; change an existing post with an edit
 (`buildLiteEditRequest`), not with a new post on its permlink.
+
+## Release notes
+
+- 0.3.0 (breaking): `linkOp(name, account, keys)` puts the new account's keys inside the signed
+  `link`, which the owner key signs; `LiteGraduateRequest` is `{ tx }` (no `keys` /
+  `memo_key`); `GraduationKeys.memo` is required; `LiteGraduated` carries `keys`.
 
 Published to the hive group npm registry on GitLab; frontends depend on it instead of vendoring it.

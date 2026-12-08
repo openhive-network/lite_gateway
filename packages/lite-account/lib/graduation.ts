@@ -4,12 +4,17 @@ import type { L2Operation, L2Transaction } from './ops.js';
 /** The lite_account method that binds a lite account to the L1 account it graduated to (once). */
 export const LINK_METHOD = 'link';
 
+/** The new L1 account's public keys (the signer's, in the chain's public-key format). */
+export type GraduationKeys = { owner: string; active: string; posting: string; memo: string };
+
 /**
- * `link` (lite_account app): `name` graduated to the L1 account `account`. Sign it with the lite
- * account's posting key; lite_account applies it once `account` exists on L1.
+ * `link` (lite_account app): `name` graduated to the L1 account `account`, created with `keys`.
+ * Sign it with the lite account's owner key; lite_account applies it once `account` exists on
+ * L1 with exactly these keys.
  */
-export function linkOp(name: string, account: string): L2Operation {
-  return { method: LINK_METHOD, args: { name, account } };
+export function linkOp(name: string, account: string, keys: GraduationKeys): L2Operation {
+  const { owner, active, posting, memo } = keys;
+  return { method: LINK_METHOD, args: { name, account, keys: { owner, active, posting, memo } } };
 }
 
 /** `GET /names/{name}/graduation`. Amounts in HBD; `threshold_hbd` is null when the policy has none. */
@@ -27,24 +32,24 @@ export type LiteGraduationView = {
   linked_account: string | null;
 };
 
-/** The new L1 account's public keys (the signer's, in the chain's public-key format). */
-export type GraduationKeys = { owner: string; active: string; posting: string; memo?: string };
-
 /**
- * `POST /graduate`: `tx` is the lite account's posting-signed lite_account `link` transaction
- * (one linkOp naming the lite name and the new account). The memo key is `memo_key`, else
- * `keys.memo`, else the posting key.
+ * `POST /graduate`: `tx` is the lite account's owner-signed lite_account `link` transaction (one
+ * linkOp naming the lite name, the new account and its keys). The gateway creates the account
+ * with the keys of the signed link only.
  */
-export type LiteGraduateRequest = { tx: L2Transaction; keys: GraduationKeys; memo_key?: string };
+export type LiteGraduateRequest = { tx: L2Transaction };
 
 /**
  * The gateway's 202: the account was created (`claimed`: from the creator's claimed-account
- * credit, `paid`: account_create at the fee). `link_trx_id` is null when the link broadcast
- * failed: relay the same `tx` again through `/l2` (relayL2).
+ * credit, `paid`: account_create at the fee) with `keys`. Compare `keys` with the signed link's
+ * and read the account back (`database_api.find_accounts`) before reporting success.
+ * `link_trx_id` is null when the link broadcast failed: relay the same `tx` again through `/l2`
+ * (relayL2).
  */
 export type LiteGraduated = {
   ok: true;
   account: string;
+  keys: GraduationKeys;
   create_trx_id: string;
   link_trx_id: string | null;
   path: 'claimed' | 'paid';
@@ -58,7 +63,8 @@ export function readGraduation(gatewayUrl: string, name: string): Promise<LiteGr
 /**
  * POST a graduation. Resolves with the created account, or throws LiteRelayError
  * (`not_eligible`, `name_taken`, `name_invalid`, `graduation_disabled`, `daily_cap`,
- * `creator_balance`, `rate_limited`, `broadcast_failed`, ...).
+ * `creator_balance`, `rate_limited`, `broadcast_failed`, ...). A lite account the gateway already
+ * created an account for is `not_eligible` naming that account: relay its link through `/l2`.
  */
 export function graduate(gatewayUrl: string, request: LiteGraduateRequest): Promise<LiteGraduated> {
   return relayOrThrow(gatewayPath(gatewayUrl, '/graduate'), postInit(request));

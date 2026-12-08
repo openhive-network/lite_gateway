@@ -88,7 +88,8 @@ New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403)
 `mixed_actors` (400), `wrong_signer` (400); its per-DID `rate_limited`
 (429) carries `retry_after_s`.
 
-`POST /graduate` only: `not_eligible` (403), `name_invalid` (400), `name_taken` (409),
+`POST /graduate` only: `not_eligible` (403; with `account` when the DID already got an account
+here), `name_invalid` (400), `name_taken` (409),
 `graduation_disabled` (503), `daily_cap` (429 + `retry_after_s`), `creator_balance` (503); one
 attempt per DID per hour (`rate_limited`, 429 + `retry_after_s`). It also answers the
 `POST /l2` codes of its `tx`.
@@ -110,14 +111,15 @@ before is `replayed` after step 4, before the ban and the windows; it counts aga
    deployment's namespace (posts app `lite_posts_test` → `lite_social_test`), and
    `update_authority` and `link` under the deployment's account app id (`LITE_GATEWAY_ACCOUNT_APP`);
 3. every operation's actor is the same `did:lite:<name>`: `args.actor`, or for
-   `update_authority` (args `{ name, role, authority }`) and `link` (args `{ name, account }`)
+   `update_authority` (args `{ name, role, authority }`) and `link` (args `{ name, account, keys }`)
    `did:lite:<args.name>`
    (`wrong_signer` for a `did:hive` actor, `mixed_actors`, `invalid_request` for anything else,
    including an `update_authority` without `args.role`); `expiration` within
    `max_expiration_minutes` (`invalid_request`);
 4. the signatures, recovered over the L2 digest of the transaction as received, satisfy, for
    every operation, one of the authorities allowed to sign it (see "Authority" below;
-   `auth_failed`). A social operation and a `link` need the **posting** authority. An `update_authority`
+   `auth_failed`). A social operation needs the **posting** authority, a `link` the **owner**
+   authority (it names the keys of the L1 account the lite name moves to). An `update_authority`
    needs the edited role's editors (`lite_account.editor_roles_for`): **owner** for `owner`
    and `posting`, the declared editor roles for an app-defined role (`invalid_request` for a
    role lite_account does not know); for `posting` the **posting** authority is accepted too.
@@ -343,25 +345,39 @@ signer produced, and the lite account's `link` (lite_account) records which acco
   "tx": {
     "app": "lite_account",
     "version": 1,
-    "operations": [{ "method": "link", "args": { "name": "alice", "account": "alice" } }],
+    "operations": [
+      {
+        "method": "link",
+        "args": {
+          "name": "alice",
+          "account": "alice",
+          "keys": { "owner": "STM…", "active": "STM…", "posting": "STM…", "memo": "STM…" }
+        }
+      }
+    ],
     "expiration": "…",
     "signatures": ["…"]
-  },
-  "keys": { "owner": "STM…", "active": "STM…", "posting": "STM…", "memo": "STM…" },
-  "memo_key": "STM…"
+  }
 }
 ```
 
-`tx` is the lite account's `link` (`linkOp(name, account)`), signed by its posting key, under
-this gateway's account app id. `keys` are the new account's public keys in the chain's format;
-the memo key is `memo_key`, else `keys.memo`, else the posting key. In this order, and with
-nothing broadcast before the last check passed:
+`tx` is the lite account's `link` (`linkOp(name, account, keys)`), signed by its **owner**
+authority, under this gateway's account app id. `args.keys` are the new account's four public
+keys in the chain's format (`invalid_request` when one is missing, not a key of this chain, or
+another field is there); the account is created with exactly these keys, each a single-key
+authority (memo: the memo key), so the signature covers them. Nothing else in the body
+describes the account: a body with fields beside `tx` and `client_id` (the former `keys` /
+`memo_key`) is `invalid_request`. In this order, and with nothing broadcast before the last
+check passed:
 
 1. `graduation_disabled` unless `LITE_GATEWAY_GRADUATION_ENABLED`, a creator key and the
    treasury (`LITE_GATEWAY_TREASURY_INTERVAL_S` > 0) are all configured.
-2. `tx` passes every `POST /l2` check with `link` as the only method (the posting authority of
-   `args.name` signed it; `auth_failed` otherwise).
-3. `not_eligible` when the account is linked already or the policy says no.
+2. `tx` passes every `POST /l2` check with `link` as the only method (the owner authority of
+   `args.name` signed it; `auth_failed` otherwise, also for a posting-signed link).
+3. `not_eligible` when the account is linked already, when this gateway already created an
+   account for the DID (`account` names it; the link did not apply yet: relay it through
+   `POST /l2`), or when the policy says no. One creation per DID: a creation hived refused
+   does not count, and the DID may try again after its hour.
 4. `name_invalid` for a name hived would refuse; `name_taken` for an existing L1 account, or
    for another lite account's name (kept for that account's own graduation).
 5. One attempt per DID per hour (`rate_limited`) and at most `LITE_GATEWAY_GRADUATION_DAILY_CAP`
@@ -378,15 +394,24 @@ nothing broadcast before the last check passed:
    default pool.
 
 ```json
-{ "ok": true, "account": "alice", "create_trx_id": "…", "link_trx_id": "…", "path": "claimed" }
+{
+  "ok": true,
+  "account": "alice",
+  "create_trx_id": "…",
+  "link_trx_id": "…",
+  "path": "claimed",
+  "keys": { "owner": "STM…", "active": "STM…", "posting": "STM…", "memo": "STM…" }
+}
 ```
 
-`202`. A failed creation answers `broadcast_failed` and broadcasts nothing else. Once the
+`202`. `keys` repeats the keys the account was created with: a client compares them with the
+ones it signed and reads the account back (`database_api.find_accounts`) before reporting
+success. A failed creation answers `broadcast_failed` and broadcasts nothing else. Once the
 account exists the answer is `202` whatever follows: a failed RC delegation is logged, and a
 failed link answers `link_trx_id: null` — the client relays the same `tx` through `POST /l2`
 (which relays `link` for that purpose). Every creation is logged at WARN with the account, path
 and fee, and counted in `/health.graduation.created`. `@hiveio/lite-account`: `linkOp`,
-`readGraduation(gatewayUrl, name)`, `graduate(gatewayUrl, { tx, keys })`.
+`readGraduation(gatewayUrl, name)`, `graduate(gatewayUrl, { tx })`.
 
 ## Health and the posting preflight
 

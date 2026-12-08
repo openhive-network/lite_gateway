@@ -134,6 +134,11 @@ const relayError = {
       type: 'integer',
       description:
         "present with pool_busy (seconds until the account's slot frees), a per-DID rate_limited of /l2 or /graduate, and daily_cap"
+    },
+    account: {
+      type: 'string',
+      description:
+        'present with a /graduate not_eligible for a DID this gateway already created an account for: that account'
     }
   }
 };
@@ -219,31 +224,38 @@ const graduationStatus = {
 
 const publicKey = { type: 'string', description: "a public key in the chain's format (STM... on mainnet)" };
 
+const linkKeys = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['owner', 'active', 'posting', 'memo'],
+  properties: { owner: publicKey, active: publicKey, posting: publicKey, memo: publicKey }
+};
+
 const graduateRequest = {
   type: 'object',
-  required: ['tx', 'keys'],
+  additionalProperties: false,
+  required: ['tx'],
   properties: {
     tx: {
       ...l2Transaction,
       description:
-        "exactly one lite_account link { name, account } under this gateway's account app id, signed by the lite account's posting key"
+        "exactly one lite_account link { name, account, keys: { owner, active, posting, memo } } under this gateway's account app id, signed by the lite account's owner authority; the account is created with exactly these keys"
     },
-    keys: {
-      type: 'object',
-      required: ['owner', 'active', 'posting'],
-      properties: { owner: publicKey, active: publicKey, posting: publicKey, memo: publicKey }
-    },
-    memo_key: { ...publicKey, description: 'the memo key (else keys.memo, else keys.posting)' },
     client_id: { type: 'string', maxLength: 128 }
   }
 };
 
 const graduated = {
   type: 'object',
-  required: ['ok', 'account', 'create_trx_id', 'link_trx_id', 'path'],
+  required: ['ok', 'account', 'create_trx_id', 'link_trx_id', 'path', 'keys'],
   properties: {
     ok: { type: 'boolean', enum: [true] },
     account: { type: 'string' },
+    keys: {
+      ...linkKeys,
+      description:
+        'the keys the account was created with; compare them with the signed link and read the account back (database_api.find_accounts) before reporting success'
+    },
     create_trx_id: { type: 'string' },
     link_trx_id: {
       type: ['string', 'null'],
@@ -551,7 +563,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a lite-signed L2 transaction (e.g. lite_social ops)',
           description:
-            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, an authority of that lite account (auth_failed): posting for a social operation and a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). The same tx sent again is replayed (409), checked before the per-DID windows, which it does not count against. " +
+            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, an authority of that lite account (auth_failed): posting for a social operation, owner for a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). The same tx sent again is replayed (409), checked before the per-DID windows, which it does not count against. " +
             AUTHORITY_RULE,
           requestBody: jsonBody('L2RelayRequest'),
           responses: {
@@ -589,7 +601,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['graduation'],
           summary: 'Create the L1 account a lite account graduates to, and relay its link',
           description:
-            "Validates tx as POST /l2 does (link is the only method; the posting authority of args.name must sign), then checks the policy (not_eligible), the new name (name_invalid; name_taken: an L1 account or another lite account's name), one attempt per DID per hour (rate_limited), the daily cap (daily_cap) and the kill switch (graduation_disabled). The creator account then creates the account with the given keys: create_claimed_account while it holds a claimed-account credit, else account_create at exactly the median fee (creator_balance when it holds less). Then it delegates RC to the new account and the link goes out as POST /l2 would relay it. Nothing is broadcast unless every check passed; a failed creation broadcasts nothing else (broadcast_failed).",
+            "Validates tx as POST /l2 does (link is the only method, carrying the new account's keys; the owner authority of args.name must sign, a posting signature is auth_failed), then checks the policy and the DID's single creation (not_eligible; a DID this gateway already created an account for gets its name in `account`: relay the link through POST /l2), the new name (name_invalid; name_taken: an L1 account or another lite account's name), one attempt per DID per hour (rate_limited), the daily cap (daily_cap) and the kill switch (graduation_disabled). The creator account then creates the account with the link's keys: create_claimed_account while it holds a claimed-account credit, else account_create at exactly the median fee (creator_balance when it holds less). Then it delegates RC to the new account and the link goes out as POST /l2 would relay it. Nothing is broadcast unless every check passed; a failed creation broadcasts nothing else (broadcast_failed).",
           requestBody: jsonBody('GraduateRequest'),
           responses: {
             '202': { description: 'created', content: { 'application/json': { schema: ref('Graduated') } } },

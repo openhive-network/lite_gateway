@@ -35,12 +35,14 @@ async function authorityEditors(deps: AuthorityDeps, role: string): Promise<stri
 
 /**
  * The signer keys of a relayed L2 transaction must satisfy, for every operation, one of the
- * authorities that may sign it (requireAuthority): posting for a social operation and a link,
- * the edited role's editors for update_authority. An account whose registration is not
- * indexed yet has no authority, so it is refused.
+ * authorities that may sign it (requireAuthority): posting for a social operation, owner for a
+ * link (it decides the keys of the L1 account the lite name moves to), the edited role's
+ * editors for update_authority. An account whose registration is not indexed yet has no
+ * authority, so it is refused.
  */
 export async function requireSignerAuthority(deps: AuthorityDeps, v: ValidatedL2): Promise<void> {
-  const editorSets = v.authorityRoles.length < v.methods.length ? [['posting']] : [];
+  const editorSets = v.authorityRoles.length + v.linkOps < v.methods.length ? [['posting']] : [];
+  if (v.linkOps > 0) editorSets.push(['owner']);
   for (const role of new Set(v.authorityRoles)) editorSets.push(await authorityEditors(deps, role));
   for (const editors of editorSets) await requireAuthority(deps, v.did, v.signers, editors);
 }

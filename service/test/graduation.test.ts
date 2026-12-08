@@ -1,6 +1,7 @@
 import {
   createLiteIdentity,
   generateKeyPair,
+  type JcsObject,
   l2Expiration,
   linkOp,
   MAINNET_CHAIN_ID,
@@ -45,6 +46,7 @@ type Attempt = {
   failed: boolean;
   path?: string;
   fee?: string;
+  create?: string;
   link?: string;
 };
 
@@ -58,7 +60,7 @@ class FakeGraduationDb implements Db {
   private nextId = 1;
 
   register(identity: LiteIdentity, rewardsHbd = '0'): void {
-    this.authorities.set(`did:lite:${identity.name}`, 'posting', { keys: [identity.postingPublicKey] });
+    this.authorities.register(identity);
     this.rewards.set(identity.name, { gate1: rewardsHbd });
   }
 
@@ -90,13 +92,17 @@ class FakeGraduationDb implements Db {
       const created = this.attempts.filter((a) => !a.failed).length;
       return rows([{ did_retry_s: mine ? 3540.5 : null, created, day_retry_s: created > 0 ? 86000.2 : null }]);
     }
+    if (text.includes('create_trx_id IS NOT NULL')) {
+      const created = this.attempts.filter((a) => a.did === params[0] && a.create && !a.failed).at(-1);
+      return rows(created ? [{ account: created.account }] : []);
+    }
     if (text.includes('INSERT INTO lite_gateway.graduations')) {
       const id = String(this.nextId++);
       this.attempts.push({ id, did: String(params[0]), account: String(params[1]), failed: false });
       return rows([{ id }]);
     }
     const attempt = this.attempts.find((a) => a.id === params[0]);
-    if (text.includes('SET path')) Object.assign(attempt ?? {}, { path: params[1], fee: params[2] });
+    if (text.includes('SET path')) Object.assign(attempt ?? {}, { path: params[1], fee: params[2], create: params[3] });
     if (text.includes('SET link_trx_id')) Object.assign(attempt ?? {}, { link: params[1] });
     if (text.includes('SET failed')) Object.assign(attempt ?? {}, { failed: true });
     if (text.includes('DELETE FROM lite_gateway.graduations') && attempt)
@@ -149,25 +155,29 @@ const BOB: LiteIdentity = { ...createLiteIdentity('bob'), registered: true };
 
 let nonces = 0;
 
-/** A fresh link transaction each call (its own nonce), as a client re-signing a retry sends. */
-function linkTx(account = 'alice', identity = ALICE): L2Transaction {
-  nonces += 1;
-  return signL2Operations(
-    [linkOp(identity.name, account)],
-    identity.postingWif,
-    'lite_account',
-    l2Expiration(10),
-    MAINNET_CHAIN_ID,
-    String(nonces)
-  );
-}
-
 const KEYS = {
   owner: generateKeyPair().publicKey,
   active: generateKeyPair().publicKey,
   posting: generateKeyPair().publicKey,
   memo: generateKeyPair().publicKey
 };
+
+/**
+ * A fresh link transaction each call (its own nonce), as a client re-signing a retry sends:
+ * owner-signed, carrying KEYS.
+ */
+function linkTx(account = 'alice', wif = ALICE.ownerWif, args: JcsObject = {}): L2Transaction {
+  nonces += 1;
+  const link = linkOp('alice', account, KEYS);
+  return signL2Operations(
+    [{ ...link, args: { ...link.args, ...args } }],
+    wif,
+    'lite_account',
+    l2Expiration(10),
+    MAINNET_CHAIN_ID,
+    String(nonces)
+  );
+}
 
 type App = Awaited<ReturnType<typeof graduationApp>>['app'];
 
@@ -248,14 +258,15 @@ describe('POST /graduate', () => {
     db.register(ALICE, '3.000');
     l1.set(l1Account(CREATOR, { hive: 0n, pendingClaimedAccounts: 2 }));
     const tx = linkTx();
-    const res = await postGraduate(app, { tx, keys: KEYS });
+    const res = await postGraduate(app, { tx });
     expect(res.statusCode, res.body).to.equal(202);
     expect(res.json()).to.deep.equal({
       ok: true,
       account: 'alice',
       create_trx_id: 'l1-trx-1',
       link_trx_id: 'link-trx-1',
-      path: 'claimed'
+      path: 'claimed',
+      keys: KEYS
     });
     expect(l1.broadcasts.map((b) => b.wif)).to.deep.equal([CREATOR_WIF, CREATOR_WIF]);
     const [create, rc] = l1.broadcasts.map((b) => b.ops[0]);
@@ -288,6 +299,7 @@ describe('POST /graduate', () => {
         failed: false,
         path: 'claimed',
         fee: '0.000 HIVE',
+        create: 'l1-trx-1',
         link: 'link-trx-1'
       }
     ]);
@@ -303,8 +315,7 @@ describe('POST /graduate', () => {
   it('pays the median fee with account_create when the creator has no credit', async () => {
     const { app, db, l1 } = await graduationApp();
     db.register(ALICE, '3.000');
-    const { memo, ...keys } = KEYS;
-    const res = await postGraduate(app, { tx: linkTx('alice-l1'), keys, memo_key: memo });
+    const res = await postGraduate(app, { tx: linkTx('alice-l1') });
     expect(res.statusCode, res.body).to.equal(202);
     expect(res.json()).to.include({ account: 'alice-l1', path: 'paid' });
     const create = l1.broadcasts[0]?.ops[0];
@@ -317,7 +328,7 @@ describe('POST /graduate', () => {
         owner: { weight_threshold: 1, account_auths: {}, key_auths: { [KEYS.owner]: 1 } },
         active: { weight_threshold: 1, account_auths: {}, key_auths: { [KEYS.active]: 1 } },
         posting: { weight_threshold: 1, account_auths: {}, key_auths: { [KEYS.posting]: 1 } },
-        memo_key: memo,
+        memo_key: KEYS.memo,
         json_metadata: JSON.stringify({ lite_graduation: { did: 'did:lite:alice' } })
       }
     });
@@ -328,7 +339,7 @@ describe('POST /graduate', () => {
   it('answers 202 with link_trx_id null when the link broadcast fails after the creation', async () => {
     const { app, db, l1 } = await graduationApp({}, true);
     db.register(ALICE, '3.000');
-    const res = await postGraduate(app, { tx: linkTx(), keys: KEYS });
+    const res = await postGraduate(app, { tx: linkTx() });
     expect(res.statusCode, res.body).to.equal(202);
     expect(res.json()).to.include({ account: 'alice', create_trx_id: 'l1-trx-1', link_trx_id: null, path: 'paid' });
     expect(l1.opNames()).to.deep.equal(['account_create_operation', 'custom_json_operation']);
@@ -340,9 +351,9 @@ describe('POST /graduate', () => {
     const { app, db, l1, relayed } = await graduationApp();
     db.register(ALICE, '3.000');
     const tx = linkTx();
-    expect((await postGraduate(app, { tx, keys: KEYS })).statusCode).to.equal(202);
+    expect((await postGraduate(app, { tx })).statusCode).to.equal(202);
     expect(db.relayed.digests.size).to.equal(1);
-    const again = await postGraduate(app, { tx, keys: KEYS });
+    const again = await postGraduate(app, { tx });
     expect(again.statusCode).to.equal(409);
     expect(again.json()).to.include({ code: 'replayed' });
     expect(db.attempts).to.have.length(1);
@@ -355,7 +366,7 @@ describe('POST /graduate', () => {
     const { app, db, l1, relayed } = await graduationApp();
     db.register(ALICE, '3.000');
     l1.failOn = 'account_create_operation';
-    const res = await postGraduate(app, { tx: linkTx(), keys: KEYS });
+    const res = await postGraduate(app, { tx: linkTx() });
     expect(res.statusCode).to.equal(502);
     expect(res.json()).to.include({ code: 'broadcast_failed' });
     expect(l1.broadcasts).to.deep.equal([]);
@@ -369,7 +380,7 @@ describe('POST /graduate', () => {
     env?: Record<string, string>;
     setup?: (s: Awaited<ReturnType<typeof graduationApp>>) => void;
     account?: string;
-    signer?: LiteIdentity;
+    signerWif?: string;
     status: number;
     code: string;
   };
@@ -407,7 +418,13 @@ describe('POST /graduate', () => {
     { case: 'an invalid L1 name', account: 'Alice!', status: 400, code: 'name_invalid' },
     { case: 'an existing L1 account', setup: ({ l1 }) => l1.set(l1Account('alice')), status: 409, code: 'name_taken' },
     { case: "another lite account's name", account: 'bob', status: 409, code: 'name_taken' },
-    { case: 'a link not signed by the posting key', signer: BOB, status: 403, code: 'auth_failed' },
+    {
+      case: "a link signed by the lite account's posting key",
+      signerWif: ALICE.postingWif,
+      status: 403,
+      code: 'auth_failed'
+    },
+    { case: "a link signed by another account's owner key", signerWif: BOB.ownerWif, status: 403, code: 'auth_failed' },
     {
       case: 'a second attempt within the hour',
       setup: ({ db }) => db.attempts.push({ id: '99', did: 'did:lite:alice', account: 'x', failed: true }),
@@ -436,18 +453,9 @@ describe('POST /graduate', () => {
       s.db.register(ALICE, '3.000');
       s.db.register(BOB, '0');
       r.setup?.(s);
-      const signer = r.signer ?? ALICE;
-      const tx = r.signer
-        ? signL2Operations(
-            [linkOp('alice', 'alice')],
-            signer.postingWif,
-            'lite_account',
-            l2Expiration(10),
-            MAINNET_CHAIN_ID
-          )
-        : linkTx(r.account ?? 'alice');
+      const tx = linkTx(r.account ?? 'alice', r.signerWif);
       const attemptsBefore = s.db.attempts.length;
-      const res = await postGraduate(s.app, { tx, keys: KEYS });
+      const res = await postGraduate(s.app, { tx });
       expect(res.statusCode, res.body).to.equal(r.status);
       expect(res.json()).to.include({ ok: false, code: r.code });
       expect(s.l1.broadcasts).to.deep.equal([]);
@@ -457,30 +465,60 @@ describe('POST /graduate', () => {
     });
   }
 
-  it('refuses a transaction that is not exactly one link under the account app', async () => {
-    const { app, db } = await graduationApp();
+  it('refuses a transaction that is not exactly one link with keys under the account app', async () => {
+    const { app, db, l1 } = await graduationApp();
     db.register(ALICE, '3.000');
-    const wrongApp = signL2Operations(
-      [linkOp('alice', 'alice')],
-      ALICE.postingWif,
-      'lite_posts',
-      l2Expiration(10),
-      MAINNET_CHAIN_ID
-    );
+    const link = linkOp('alice', 'alice', KEYS);
+    const wrongApp = signL2Operations([link], ALICE.ownerWif, 'lite_posts', l2Expiration(10), MAINNET_CHAIN_ID);
     const twoOps = signL2Operations(
-      [linkOp('alice', 'alice'), linkOp('alice', 'alice2')],
-      ALICE.postingWif,
+      [link, linkOp('alice', 'alice2', KEYS)],
+      ALICE.ownerWif,
       'lite_account',
       l2Expiration(10),
       MAINNET_CHAIN_ID
     );
-    for (const tx of [wrongApp, twoOps]) {
-      const res = await postGraduate(app, { tx, keys: KEYS });
-      expect(res.statusCode).to.equal(400);
+    const noKeys = signL2Operations(
+      [linkOp('alice', 'alice', KEYS)].map((op) => ({ ...op, args: { name: 'alice', account: 'alice' } })),
+      ALICE.ownerWif,
+      'lite_account',
+      l2Expiration(10),
+      MAINNET_CHAIN_ID
+    );
+    const otherPrefix = linkTx('alice', ALICE.ownerWif, { keys: { ...KEYS, owner: `TST${KEYS.owner.slice(3)}` } });
+    for (const body of [
+      { tx: wrongApp },
+      { tx: twoOps },
+      { tx: noKeys },
+      { tx: otherPrefix },
+      { tx: linkTx(), keys: KEYS },
+      { tx: linkTx(), memo_key: KEYS.memo }
+    ]) {
+      const res = await postGraduate(app, body);
+      expect(res.statusCode, JSON.stringify(Object.keys(body))).to.equal(400);
       expect(res.json()).to.include({ code: 'invalid_request' });
     }
-    const badKey = await postGraduate(app, { tx: linkTx(), keys: { ...KEYS, owner: `TST${KEYS.owner.slice(3)}` } });
-    expect(badKey.json()).to.include({ code: 'invalid_request' });
+    expect(l1.broadcasts).to.deep.equal([]);
+    expect(db.attempts).to.deep.equal([]);
+    await app.close();
+  });
+
+  it('creates one account per DID: a second graduation before the link applied names the first account', async () => {
+    const { app, db, l1, relayed } = await graduationApp({}, true);
+    db.register(ALICE, '3.000');
+    const first = await postGraduate(app, { tx: linkTx('alice-l1') });
+    expect(first.json()).to.include({ account: 'alice-l1', link_trx_id: null });
+    const broadcastsBefore = l1.broadcasts.length;
+    const again = await postGraduate(app, { tx: linkTx('alice-two') });
+    expect(again.statusCode, again.body).to.equal(403);
+    expect(again.json()).to.deep.equal({
+      ok: false,
+      code: 'not_eligible',
+      message: 'alice already graduated to alice-l1; relay the link',
+      account: 'alice-l1'
+    });
+    expect(l1.broadcasts.length).to.equal(broadcastsBefore);
+    expect(relayed).to.deep.equal([]);
+    expect(db.attempts.map((a) => a.account)).to.deep.equal(['alice-l1']);
     await app.close();
   });
 });

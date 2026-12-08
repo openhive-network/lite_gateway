@@ -3,6 +3,7 @@ import { graduate, linkOp, readGraduation, type LiteGraduateRequest } from './gr
 import { LiteRelayError } from './http.js';
 
 const GATEWAY = 'https://gw.example/lite-gateway-api/';
+const KEYS = { owner: 'STM1', active: 'STM2', posting: 'STM3', memo: 'STM4' };
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -13,8 +14,11 @@ afterEach(() => {
 });
 
 describe('graduation', () => {
-  it('builds the lite_account link operation', () => {
-    expect(linkOp('alice', 'alice-l1')).to.deep.equal({ method: 'link', args: { name: 'alice', account: 'alice-l1' } });
+  it('builds the lite_account link operation carrying the new account keys', () => {
+    expect(linkOp('alice', 'alice-l1', KEYS)).to.deep.equal({
+      method: 'link',
+      args: { name: 'alice', account: 'alice-l1', keys: KEYS }
+    });
   });
 
   it('reads a name’s eligibility from /names/{name}/graduation', async () => {
@@ -35,8 +39,13 @@ describe('graduation', () => {
 
   it('POSTs /graduate and rejects with the gateway’s error code', async () => {
     const request: LiteGraduateRequest = {
-      tx: { app: 'lite_account', version: 1, operations: [linkOp('alice', 'alice')], expiration: 'x', signatures: [] },
-      keys: { owner: 'STM1', active: 'STM2', posting: 'STM3', memo: 'STM4' }
+      tx: {
+        app: 'lite_account',
+        version: 1,
+        operations: [linkOp('alice', 'alice', KEYS)],
+        expiration: 'x',
+        signatures: []
+      }
     };
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
