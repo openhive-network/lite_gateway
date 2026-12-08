@@ -132,3 +132,24 @@ export class FakeAuthorities {
     return [{ satisfied: this.satisfied(String(params[0]), String(params[1]), keys) }];
   }
 }
+
+/** lite_gateway.relayed_digests in memory, answering the statements of db/relayed-digests.ts. */
+export class FakeRelayedDigests {
+  readonly digests = new Set<string>();
+
+  /** The rows of a relayed_digests statement, or undefined for any other statement. */
+  answer(text: string, params: unknown[]): { digest: string }[] | undefined {
+    if (!text.includes('lite_gateway.relayed_digests')) return undefined;
+    const given = Array.isArray(params[0]) ? params[0].map(String) : [];
+    if (text.includes('INSERT INTO')) {
+      const present = given.filter((d) => this.digests.has(d));
+      for (const d of given) this.digests.add(d);
+      return present.map((digest) => ({ digest }));
+    }
+    if (text.includes('DELETE FROM')) {
+      for (const d of given) this.digests.delete(d);
+      return [];
+    }
+    return given.filter((d) => this.digests.has(d)).map((digest) => ({ digest }));
+  }
+}

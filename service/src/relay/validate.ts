@@ -127,10 +127,18 @@ export const L2_MAX_TX_BYTES = 16 * 1024;
 export const L2_MAX_OPERATIONS = 10;
 
 /**
- * A relayable L2 transaction: its one lite actor, its methods, the keys that signed it, and
- * the roles its lite_account.update_authority operations edit (empty for any other transaction).
+ * A relayable L2 transaction: its one lite actor, its methods, the keys that signed it, the
+ * roles its lite_account.update_authority operations edit (empty for any other transaction),
+ * and the L2 digest (hex) its signatures cover.
  */
-export type ValidatedL2 = { did: string; name: string; methods: string[]; signers: string[]; authorityRoles: string[] };
+export type ValidatedL2 = {
+  did: string;
+  name: string;
+  methods: string[];
+  signers: string[];
+  authorityRoles: string[];
+  digest: string;
+};
 
 type L2Op = L2RelayRequest['tx']['operations'][number];
 
@@ -172,7 +180,11 @@ function authorityRole(op: L2Op): string {
   return role;
 }
 
-function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: string): string[] {
+function l2Signers(
+  raw: Record<string, unknown>,
+  signatures: string[],
+  chainId: string
+): { signers: string[]; digest: string } {
   if (signatures.length === 0) fail('auth_failed', 'the transaction carries no signature');
   const { signatures: _signatures, ...signedFields } = raw;
   let digest: string;
@@ -183,7 +195,7 @@ function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: 
     throw error;
   }
   try {
-    return [...new Set(signatures.map((sig) => recoverPublicKey(digest, sig)))];
+    return { signers: [...new Set(signatures.map((sig) => recoverPublicKey(digest, sig)))], digest };
   } catch (error) {
     return fail('auth_failed', error instanceof Error ? error.message : 'unrecoverable signature');
   }
@@ -191,8 +203,9 @@ function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: 
 
 /**
  * The checks of POST /l2 that need no database: caps, the app/method allow-list, one did:lite
- * actor, expiration, and the signer keys recovered over the digest of `raw` -- the transaction
- * exactly as received and as it will be broadcast (`tx` is its schema-checked view). Whether
+ * actor, expiration, and the signer keys recovered over the digest of `raw` (also returned, the
+ * replay-store key) -- the transaction exactly as received and as it will be broadcast (`tx` is
+ * its schema-checked view). Whether
  * those keys satisfy the actor's authorities is checked against lite_account afterwards.
  */
 export function validateL2Relay(
@@ -216,7 +229,7 @@ export function validateL2Relay(
   const actor = l2Actor(tx.operations.map((op) => opActor(op, accountOp(op, NAMED_ACCOUNT_METHODS))));
   const authorityRoles = tx.operations.filter(isAuthorityOp).map(authorityRole);
   checkExpiration(tx.expiration, cfg.maxExpirationMinutes, nowMs);
-  return { ...actor, methods, signers: l2Signers(raw, tx.signatures, cfg.chainId), authorityRoles };
+  return { ...actor, methods, ...l2Signers(raw, tx.signatures, cfg.chainId), authorityRoles };
 }
 
 /** A graduation's link transaction: its lite actor and signers (as /l2 validates them) and the new L1 account. */

@@ -26,7 +26,10 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
   transactions (attestation signed by the lite posting key over the exact content, unsigned
   `register_account` on the first post), checks every lite signature against the lite
   account's authority as the chain apps will (`l2.resolve_authority`: weights, expiry,
-  account members; `auth_failed` otherwise, nothing broadcast), applies per-identity daily quotas and the gate
+  account members; `auth_failed` otherwise, nothing broadcast), takes only a free permlink
+  (`permlink_taken` for any comment of the gate, booked here or on chain: hived would apply it
+  as an edit), relays each signed transaction once (`replayed` for a repeat, on every relay
+  route; `docs/api.md`, "Permlinks and replays"), applies per-identity daily quotas and the gate
   account's hived posting intervals, broadcasts one L1 transaction signed with the gate's
   posting key, records the post.
 - **Pools** several gate accounts and tells clients which one to sign for (`GET /gates/next`).

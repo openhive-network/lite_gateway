@@ -131,6 +131,31 @@ Eric Frias, lite_gateway#31:
   yet); a later post of an account this gateway registered but lite_account has not indexed
   answers `relay_unavailable` + `retry_after_s` rather than going out unchecked.
 
+## A new post only creates its permlink; a signed transaction is relayed once (2026-12-08)
+
+Eric Frias, lite_gateway#34 (the overwrite and the replay fixed together, one relay path):
+
+- hived applies a `comment_operation` on an existing (author, permlink) with the same parent
+  as an edit, so `/reply`, `/post` and a dequeued root post refuse (`permlink_taken`) any
+  permlink of the gate this gateway booked (live, of any lite account, or deleted) and any
+  comment of the gate on chain. The chain is read from `lite_posts.bridge_posts` first and
+  from hived's `database_api.find_comments` otherwise: lite_posts indexes only gate comments
+  carrying a bridge marker, so it can prove a permlink taken but never free. Edits go through
+  `/edit` only.
+- This replaces "replays are not the gateway's business" (`/l2`): every lite-signed
+  transaction a relay route broadcasts (attestations, retractions, tombstone attestations,
+  `/l2` transactions, the graduation link) is keyed by its L2 digest in
+  `lite_gateway.relayed_digests`; a repeat answers `replayed` (409) before anything is counted
+  or broadcast. The digest is recorded in the database transaction that charges the relay
+  (quota, `/l2` window) and released on every path that gives the charge back (failed
+  broadcast, busy gate, queue entry cancelled or expired), so an honest retry of a failed
+  relay is not a replay. Rows live until the transaction's `expiration`. `nonce` is not a
+  replay protection; the unsigned `register_tx` is not keyed. A new relay route must record
+  and release its digests the same way.
+- A new post's checks run in this order: gate and validation, authority, permlink, replay
+  store, CAPTCHA, ban and registration (the identity row is the first write), quota with the
+  digest, gate slot, broadcast.
+
 ## Still open
 
 - Tiered pools: modelled as several pools; promotion rules not written.

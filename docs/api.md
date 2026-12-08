@@ -70,6 +70,11 @@ v0 codes: `invalid_request`, `content_mismatch`, `bad_signature`, `rate_limited`
 `permlink_taken`, `broadcast_failed`, `relay_unavailable` (also, with `retry_after_s`, a post by
 an account registered moments ago that `lite_account` has not indexed yet).
 
+`replayed` (409) on every route that relays a lite-signed payload: the transaction was
+relayed before (see "Permlinks and replays" below). A client that sends the same transaction
+again after a network error can read it as "already relayed"; one that re-signs on retry never
+sees it.
+
 `auth_failed` (403) on every route that relays a lite-signed payload (`/reply`, `/post`,
 `/queue/{id}/post`, `/edit`, `/delete`, `/l2`, `/graduate`): the signatures do not satisfy
 the lite account's authority (see "Authority" below).
@@ -95,7 +100,8 @@ framework defines it (`app`, `version`, `operations[]`, `expiration`, `nonce?`,
 `signatures[]`). `@hiveio/lite-account` builds it: `buildSocialOp(method, args)`,
 `signL2Operations(ops, postingWif, app, expiration, chainId)`, then `relayL2(gateway, tx)`.
 
-Checked in this order, all before anything is broadcast or counted:
+Checked in this order, all before anything is broadcast or counted (a transaction relayed
+before is `replayed` after step 4, before the ban and the windows; it counts against neither):
 
 1. at most 16 KiB of JSON and 10 operations (`too_large`);
 2. `tx.app` is in the allow-list (`app_not_relayed`) and every method is listed for it
@@ -138,9 +144,9 @@ parsed `json`, and the gateway verifies the signatures over exactly the object i
 
 Answer: **202** `{ ok: true, trx_id, gate, app }`. Each relay is recorded in
 `lite_gateway.l2_relays (did, app, methods, budget, gate, trx_id, relayed_at)`, the audit log
-and the per-DID windows (`budget` = `l2` or `authority`). Replays are not the gateway's
-business: the same signed transaction relayed twice is broadcast twice, and the app's receipt
-(`l2_seen_digests`) refuses the duplicate.
+and the per-DID windows (`budget` = `l2` or `authority`), and its digest in the replay store
+in the same database transaction: the same signed transaction sent again is `replayed`
+(see "Permlinks and replays").
 
 ## Lite account authority (`GET /names/{name}/authority`)
 
@@ -225,6 +231,36 @@ hived allows one root post per author per 5 minutes, so with a small pool root p
 `waitForLiteQueue()` in `@hiveio/lite-account` does steps 2–3 (`postLiteRootPost()` returns
 the ticket instead of throwing). `GET /info` → `limits.root_queue: { depth, max_wait_s,
 sign_window_s }`; `depth: 0` means this gateway never queues.
+
+## Permlinks and replays
+
+**A new post takes only a free permlink.** hived applies a `comment_operation` on an existing
+(author, permlink) with the same parent as an edit, whoever's attestation travels with it. So
+`/reply`, `/post` and a dequeued root post answer `permlink_taken` (409) for a permlink of the
+gate that this gateway booked (a live post of the same lite account: use `/edit`; another
+account's; or a deleted one, whoever attests it) and for any comment of the gate on chain the
+gateway never booked. The chain is read from `lite_posts.bridge_posts` first (a row answers
+without a round trip) and otherwise from hived (`database_api.find_comments`): lite_posts
+indexes only the gate comments carrying a bridge marker, so only hived can say a permlink is
+free. A queued root post's permlink is checked again when it is posted.
+
+**A signed transaction is relayed once.** The replay store
+(`lite_gateway.relayed_digests (digest, app, expiration, relayed_at)`) keys every relayed
+lite-signed transaction by its L2 digest (what its signatures cover): the attestation of a new
+post or an edit, a delete's `retract_tx` and `tombstone_attest_tx`, a `POST /l2` transaction
+and a graduation's link. A transaction whose digest is there answers `replayed` (409) before
+anything is counted or broadcast, until its `expiration`, when the row is purged (an expired
+transaction is refused anyway). The digest is recorded in the same database transaction that
+charges the request (a new post's quota, an `/l2` window) and given back when the relay does
+not go out (a failed broadcast, a busy gate, a queued post cancelled or expired), so the same
+transaction can be sent again. `nonce` is no replay protection: it only makes two otherwise
+identical transactions differ. The unsigned `register_tx` is not keyed; its attestation is.
+
+**Order of the checks of a new post:** gate and validation, authority, permlink, replay store,
+CAPTCHA (a first post), ban and registration policy (the identity row is written here, not
+earlier), daily quota with the digest, gate slot, broadcast. An edit or delete checks the
+replay store right after the authority, before the post's ownership: a delete that went out
+ended it, and its replay answers `replayed`.
 
 ## Authority
 

@@ -18,6 +18,7 @@ const HTTP_STATUS: Record<GatewayErrorCode, number> = {
   bad_signature: 400,
   rate_limited: 429,
   permlink_taken: 409,
+  replayed: 409,
   broadcast_failed: 502,
   relay_unavailable: 503,
   pool_busy: 503,

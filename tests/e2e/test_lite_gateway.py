@@ -26,17 +26,23 @@ Scenarios:
                   refunded); a fourth turns ready, is left unsigned and expires
                   (sign_window_elapsed).
   edit          : /edit re-posts a reply with new content + attestation -> lite_posts moves
-                  current_hash and the attestation stays current.
+                  current_hash and the attestation stays current; the same edit request again
+                  -> 409 replayed.
+  overwrite     : bert (another lite account) signs an attestation of alice's permlink for his
+                  own name: /edit -> not_owner, the same attestation as a new /reply ->
+                  permlink_taken, nothing broadcast, alice's comment unchanged and still hers.
   delete        : /delete of a root post without replies or votes -> L1 delete_comment
-                  (mode l1_delete) -> deleted_block and retracted_block.
+                  (mode l1_delete) -> deleted_block and retracted_block; the same delete
+                  request again -> 409 replayed.
   tombstone     : /delete of a reply that has a reply -> hived refuses delete_comment, the
                   gateway blank-edits it to the attested tombstone (mode tombstone) ->
-                  retracted_block, current_hash = tombstone digest, attestation current.
+                  retracted_block, current_hash = tombstone digest, attestation current; the
+                  deleted reply's original request again -> permlink_taken.
   availability  : /names/<n>/availability reports lite-taken and L1-taken names.
   l2 relay      : alice relays a lite_social `follow` through /l2 -> ONE custom_json with id =
                   the deployed social namespace, required_posting_auths = [gate1] and json = the
-                  signed tx as sent; the same tx again is relayed again (replay is the app's
-                  business); another key -> auth_failed, a did:hive actor -> wrong_signer, an
+                  signed tx as sent; the same tx again -> 409 replayed, not broadcast nor
+                  counted against the window; another key -> auth_failed, a did:hive actor -> wrong_signer, an
                   unlisted method -> method_not_relayed (none of them broadcast); the per-DID
                   limit (lowered to L2_RATE_MAX here) -> rate_limited.
   authority     : erin (a fresh lite account) reads /names/erin/authority, enrols a passkey root
@@ -214,6 +220,16 @@ def with_user(url: str, user: str) -> str:
 def http_get(url: str) -> tuple[int, dict]:
     try:
         with urllib.request.urlopen(url, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def http_post(url: str, body: JsonDict) -> tuple[int, JsonDict]:
+    """POST `body` as JSON, as a client re-sending a saved request does."""
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
@@ -533,8 +549,9 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert scalar(session, "SELECT tier FROM lite_gateway.identities WHERE did='did:lite:alice'") is not None
 
     # ---- second reply, already registered: no register_tx, waits out the 3s reply interval ----
+    r2_request = tmp_path / "r2-request.json"
     rc, r2 = gw.client("reply", "--identity", str(alice), "--name", "alice", "--parent", "initminer/base",
-                       "--body", "second reply")
+                       "--body", "second reply", "--save-request", str(r2_request), "--expiration-min", "30")
     assert rc == 0 and r2["ok"] is True, r2
     assert r2["permlink"] != r1["permlink"]
 
@@ -627,19 +644,50 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
 
     # ---- edit alice's first reply: a new version, attested again -> still current ----
     before = bridge_post(session, GATE, r1["permlink"])
+    e1_request = tmp_path / "e1-request.json"
     rc, e1 = gw.client("edit", "--identity", str(alice), "--name", "alice", "--l1-author", GATE,
                        "--permlink", r1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
-                       "--body", "hello again, edited", "--tags", "test")
+                       "--body", "hello again, edited", "--tags", "test", "--save-request", str(e1_request))
     assert rc == 0 and e1["ok"] is True and e1["permlink"] == r1["permlink"], e1
     settle(init_node, haf_node)
     after = bridge_post(session, GATE, r1["permlink"])
     assert after["current_hash"] != before["current_hash"], (before, after)
     assert after["is_current"] is True, after
+    # the same edit again (an attestation is public on chain): relayed once
+    status, replayed = http_post(f"{gw.url}/edit", json.loads(e1_request.read_text()))
+    assert status == 409 and replayed["code"] == "replayed", replayed
+    assert scalar(session, "SELECT count(*) FROM lite_gateway.relayed_digests WHERE app=:a", a=LP) >= 1
+
+    # ---- bert attests alice's permlink for his own name: not hers to edit, not his to post ----
+    bert = tmp_path / "bert.json"
+    rc, joined = gw.client("reply", "--identity", str(bert), "--name", "bert", "--parent", "initminer/base",
+                           "--body", "bert joins")
+    assert rc == 0 and joined["ok"] is True, joined
+    settle(init_node, haf_node)
+    hijack = tmp_path / "bert-hijack.json"
+    rc, not_owner = gw.client("edit", "--identity", str(bert), "--name", "bert", "--l1-author", GATE,
+                              "--permlink", r1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                              "--body", "bert was here", "--save-request", str(hijack))
+    assert rc == 1 and not_owner["code"] == "not_owner", not_owner
+    signed = json.loads(hijack.read_text())
+    status, taken = http_post(f"{gw.url}/reply", {k: signed[k] for k in ("attester", "comment", "attest_tx")})
+    assert status == 409 and taken["code"] == "permlink_taken", taken
+    assert scalar(session, "SELECT replies FROM lite_gateway.quota_ledger WHERE did='did:lite:bert' "
+                           "ORDER BY day DESC LIMIT 1") == 1
+    settle(init_node, haf_node)
+    unchanged = bridge_post(session, GATE, r1["permlink"])
+    assert unchanged["current_hash"] == after["current_hash"] and unchanged["is_current"] is True, unchanged
+    assert attested_did(session, GATE, r1["permlink"]) == "did:lite:alice"
+    assert rpc(hive_api_of(init_node), "database_api.find_comments",
+               {"comments": [[GATE, r1["permlink"]]]})["comments"][0]["body"] == "hello again, edited"
 
     # ---- delete the root post p1 (no replies, no votes): hived deletes it ----
+    d1_request = tmp_path / "d1-request.json"
     rc, d1 = gw.client("delete", "--identity", str(alice), "--name", "alice", "--l1-author", GATE,
-                       "--permlink", p1["permlink"], "--parent-permlink", "test")
+                       "--permlink", p1["permlink"], "--parent-permlink", "test", "--save-request", str(d1_request))
     assert rc == 0 and d1["ok"] is True and d1["mode"] == "l1_delete", d1
+    status, replayed = http_post(f"{gw.url}/delete", json.loads(d1_request.read_text()))
+    assert status == 409 and replayed["code"] == "replayed", replayed
     settle(init_node, haf_node)
     deleted = bridge_post(session, GATE, p1["permlink"])
     assert deleted["deleted_block"] is not None and deleted["retracted_block"] is not None, deleted
@@ -662,6 +710,11 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert tombstoned["is_current"] is True, tombstoned
     assert scalar(session, "SELECT delete_mode FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
                   a=GATE, p=r2["permlink"]) == "tombstone"
+    # the deleted reply's original request again cannot bring it back
+    status, taken = http_post(f"{gw.url}/reply", json.loads(r2_request.read_text()))
+    assert status == 409 and taken["code"] == "permlink_taken", taken
+    settle(init_node, haf_node)
+    assert bridge_post(session, GATE, r2["permlink"])["current_hash"] == tombstoned["current_hash"]
 
     # ---- /l2: alice relays lite_social ops signed with her posting key ----
     _, info = gw.client("info")
@@ -671,9 +724,9 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     sent = tmp_path / "follow-tx.json"
     rc, f1 = gw.client(*follow, "--args", json.dumps({"following": "did:lite:bob"}), "--save-tx", str(sent))
     assert rc == 0 and f1 == {"ok": True, "trx_id": f1["trx_id"], "gate": GATE, "app": LS}, f1
-    # the same signed tx again: the gateway relays it; the app's receipt refuses the duplicate
+    # the same signed tx again: relayed once, the replay neither broadcast nor counted
     rc, f2 = gw.client("l2", "--tx", str(sent))
-    assert rc == 0 and f2["ok"] is True and f2["trx_id"] != f1["trx_id"], f2
+    assert rc == 1 and f2["code"] == "replayed", f2
     rc, wrong_key = gw.client(*follow, "--args", json.dumps({"following": "did:lite:carol"}), "--other-key")
     assert rc == 1 and wrong_key["code"] == "auth_failed", wrong_key
     rc, hive_actor = gw.client(*follow, "--args", json.dumps({"following": "did:lite:bob"}),
@@ -682,7 +735,7 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     rc, unlisted = gw.client("l2", "--identity", str(alice), "--name", "alice", "--method", "community_set_role",
                              "--args", json.dumps({"community": "hive-1", "account": "did:lite:bob", "role": "mod"}))
     assert rc == 1 and unlisted["code"] == "method_not_relayed", unlisted
-    for i in range(L2_RATE_MAX - 2):
+    for i in range(L2_RATE_MAX - 1):
         rc, more = gw.client(*follow, "--args", json.dumps({"following": f"did:lite:friend{i}"}))
         assert rc == 0 and more["ok"] is True, more
     rc, limited = gw.client(*follow, "--args", json.dumps({"following": "did:lite:dave"}))
@@ -691,7 +744,7 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     on_chain = relayed_custom_jsons(session, LS)
     assert len(on_chain) == L2_RATE_MAX, on_chain  # the refused relays broadcast nothing
     assert all(op["auths"] == [GATE] for op in on_chain), on_chain
-    assert on_chain[0]["json"] == sent.read_text() and on_chain[1]["json"] == sent.read_text(), on_chain
+    assert [op["json"] for op in on_chain].count(sent.read_text()) == 1, on_chain
     assert scalar(session, "SELECT count(*) FROM lite_gateway.l2_relays WHERE did='did:lite:alice' "
                            "AND app=:a AND methods = ARRAY['follow'] AND trx_id IS NOT NULL", a=LS) == L2_RATE_MAX
 

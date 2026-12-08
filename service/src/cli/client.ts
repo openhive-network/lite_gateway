@@ -7,17 +7,17 @@
  *   node dist/client.mjs availability  --gateway URL --name NAME
  *   node dist/client.mjs health        --gateway URL
  *   node dist/client.mjs reply         --gateway URL --identity FILE --name NAME --parent AUTHOR/PERMLINK --body TEXT
- *                                      [--title T] [--tags a,b] [--pool P] [--sign-with FILE]
+ *                                      [--title T] [--tags a,b] [--pool P] [--sign-with FILE] [--save-request FILE]
  *   node dist/client.mjs post          --gateway URL --identity FILE --name NAME --category CAT --title T --body TEXT
  *                                      [--tags a,b] [--pool P] [--expiration-min M] [--no-wait] [--sign-with FILE]
  *   node dist/client.mjs queue-status  --gateway URL --id QUEUE_ID
  *   node dist/client.mjs queue-cancel  --gateway URL --id QUEUE_ID
  *   node dist/client.mjs edit          --gateway URL --identity FILE --name NAME --l1-author A --permlink P
  *                                      --parent-permlink Y [--parent-author X] --body TEXT [--title T] [--tags a,b]
- *                                      [--sign-with FILE]
+ *                                      [--sign-with FILE] [--save-request FILE]
  *   node dist/client.mjs delete        --gateway URL --identity FILE --name NAME --l1-author A --permlink P
  *                                      --parent-permlink Y [--parent-author X] [--sign-with FILE]
- *                                      [--tombstone-sign-with FILE]
+ *                                      [--tombstone-sign-with FILE] [--save-request FILE]
  *   node dist/client.mjs l2            --gateway URL --identity FILE --name NAME --method M --args JSON
  *                                      [--app APP] [--actor DID] [--other-key | --sign-with FILE] [--save-tx FILE]
  *   node dist/client.mjs l2            --gateway URL --tx FILE
@@ -44,6 +44,7 @@
  * reply/post/edit/delete sign with the identity's posting key, or with the key in a
  * { publicKey, wif } FILE (--sign-with: another key of the account's posting authority, or
  * none of it); delete's --tombstone-sign-with signs the tombstone attestation with another key.
+ * reply/edit/delete --save-request writes the request body sent to FILE (to send it again).
  *
  * `l2` signs ONE operation `M` with `args.actor` = did:lite:NAME (or --actor) plus the --args
  * JSON with the identity's posting key (--other-key: a fresh key instead; --sign-with: the key
@@ -286,9 +287,17 @@ async function newPost(kind: 'reply' | 'root', gateway: string, opts: Map<string
   return { sign, gateAccount: next.account, posted };
 }
 
+/** --save-request: the request body as sent, for a caller that sends it again. */
+function saveRequest(opts: Map<string, string>, request: unknown): void {
+  const saveTo = opts.get('save-request');
+  if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(request));
+}
+
 async function reply(gateway: string, opts: Map<string, string>): Promise<Relayed> {
   const post = await newPost('reply', gateway, opts);
-  const result = await postJson(`${gateway}/reply`, post.sign(post.gateAccount), relayOkSchema);
+  const request = post.sign(post.gateAccount);
+  saveRequest(opts, request);
+  const result = await postJson(`${gateway}/reply`, request, relayOkSchema);
   post.posted(result);
   return result;
 }
@@ -361,6 +370,7 @@ async function edit(gateway: string, opts: Map<string, string>): Promise<Relayed
       tags: tagsOf(opts)
     }
   });
+  saveRequest(opts, built.request);
   return postJson(`${gateway}/edit`, built.request, relayOkSchema);
 }
 
@@ -371,6 +381,7 @@ async function remove(gateway: string, opts: Map<string, string>) {
     const identity = signingAs(post.identity, opts, 'tombstone-sign-with');
     request.tombstone_attest_tx = buildLiteDeleteRequest({ ...post, identity }).request.tombstone_attest_tx;
   }
+  saveRequest(opts, request);
   return postJson(`${gateway}/delete`, request, relayDeletedSchema);
 }
 
