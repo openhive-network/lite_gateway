@@ -150,6 +150,12 @@ async function l2App(failWith?: Error) {
 
 const ALICE: LiteIdentity = { ...createLiteIdentity('alice'), registered: true };
 const BOB = 'did:lite:bob';
+const LINK_KEYS = {
+  owner: generateKeyPair().publicKey,
+  active: generateKeyPair().publicKey,
+  posting: generateKeyPair().publicKey,
+  memo: generateKeyPair().publicKey
+};
 
 let nonces = 0;
 
@@ -373,16 +379,21 @@ describe('POST /l2 lite_account.update_authority', () => {
     await app.close();
   });
 
-  it('relays a posting-signed link for did:lite:<args.name> (a graduation link retried) in the social window', async () => {
+  it('relays an owner-signed link for did:lite:<args.name> (a graduation link retried) in the social window', async () => {
     const { app, db, broadcasts } = await l2App();
     db.register(ALICE);
-    const tx = signedBy([linkOp('alice', 'alice')], [ALICE.postingWif]);
+    const link = linkOp('alice', 'alice', LINK_KEYS);
+    for (const wif of [ALICE.postingWif, generateKeyPair().wif]) {
+      const refused = await post(app, { tx: signedBy([link], [wif]) });
+      expect(refused.statusCode).to.equal(403);
+      expect(refused.json()).to.include({ code: 'auth_failed' });
+    }
+    expect(broadcasts).to.deep.equal([]);
+    const tx = signedBy([link], [ALICE.ownerWif]);
     const res = await post(app, { tx });
     expect(res.statusCode, res.body).to.equal(202);
     expect(broadcasts).to.deep.equal([{ gate: 'gate1', app: 'lite_account', json: JSON.stringify(tx) }]);
     expect(db.relays.map((r) => [r.did, r.budget, r.methods])).to.deep.equal([['did:lite:alice', 'l2', ['link']]]);
-    const byOther = await post(app, { tx: signedBy([linkOp('alice', 'alice')], [generateKeyPair().wif]) });
-    expect(byOther.json()).to.include({ code: 'auth_failed' });
     await app.close();
   });
 

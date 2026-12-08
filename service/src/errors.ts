@@ -52,7 +52,9 @@ export class GatewayError extends Error {
   constructor(
     readonly code: GatewayErrorCode,
     message: string,
-    readonly retryAfterS?: number
+    readonly retryAfterS?: number,
+    /** The L1 account the refusal is about (not_eligible: the account a DID already graduated to). */
+    readonly account?: string
   ) {
     super(message);
     this.name = 'GatewayError';
@@ -64,11 +66,18 @@ export function fail(code: GatewayErrorCode, message: string, retryAfterS?: numb
   throw new GatewayError(code, message, retryAfterS);
 }
 
-export type ErrorBody = { ok: false; code: GatewayErrorCode; message: string; retry_after_s?: number };
+export type ErrorBody = {
+  ok: false;
+  code: GatewayErrorCode;
+  message: string;
+  retry_after_s?: number;
+  account?: string;
+};
 
 export function errorBody(e: GatewayError): ErrorBody {
   const body: ErrorBody = { ok: false, code: e.code, message: e.message };
   if (e.retryAfterS !== undefined) body.retry_after_s = e.retryAfterS;
+  if (e.account !== undefined) body.account = e.account;
   return body;
 }
 

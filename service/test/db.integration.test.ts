@@ -16,7 +16,14 @@ import type { GatewayConfig } from '../src/config';
 import { createDb, type Db } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
 import { bridgeGatesIndexUrl, indexedGate } from '../src/db/haf';
-import { dropGraduation, markCreated, markFailed, markLinked, takeGraduationSlot } from '../src/db/graduations';
+import {
+  createdAccount,
+  dropGraduation,
+  markCreated,
+  markFailed,
+  markLinked,
+  takeGraduationSlot
+} from '../src/db/graduations';
 import { consumeQuota, refundQuota, touchIdentity } from '../src/db/identities';
 import { completeL2Relay, dropL2Relay, takeL2RelaySlot } from '../src/db/l2-relays';
 import { findPost, markDeleted, markEdited, recordPost } from '../src/db/posts';
@@ -366,6 +373,25 @@ describe.skipIf(!url)('graduation attempts (integration)', () => {
     const capped = await take('itest-g4');
     expect(capped).to.deep.include({ taken: false, refusal: 'daily_cap' });
     if (!capped.taken) expect(capped.retryAfterS).to.be.within(86_399, 86_400);
+  });
+
+  it("reads a DID's created account: a creation that went out, not one in flight or refused", async () => {
+    const did = 'did:lite:itest-c1';
+    const attempt = async (account: string): Promise<string> => {
+      const rows = await db.query<{ id: string }>(
+        `INSERT INTO lite_gateway.graduations (did, account, attempted_at)
+         VALUES ($1, $2, now() - interval '2 hours') RETURNING id::text AS id`,
+        [did, account]
+      );
+      return rows[0]?.id ?? '';
+    };
+    const refused = await attempt('itest-c1-refused');
+    await markFailed(db, refused);
+    await attempt('itest-c1-in-flight');
+    expect(await createdAccount(db, did)).to.equal(undefined);
+    await markCreated(db, await attempt('itest-c1'), 'paid', '3.000 HIVE', 'itest-c1-create');
+    expect(await createdAccount(db, did)).to.equal('itest-c1');
+    expect(await createdAccount(db, 'did:lite:itest-c2')).to.equal(undefined);
   });
 });
 

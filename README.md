@@ -156,8 +156,13 @@ $C queue-cancel --gateway $GW --id QUEUE_ID
 A lite account whose author payouts through this deployment's pool accounts reach a threshold
 (`LITE_GATEWAY_GRADUATION_POLICY=rewards`; or a fixed list, `allowlist`) can graduate: the
 creator account creates an L1 account with the keys the user's signer produced, delegates RC to
-it, and the gateway relays the lite account's `link` (docs/api.md, "Graduation"). Operator
-setup, once:
+it, and the gateway relays the lite account's `link` (docs/api.md, "Graduation"). The keys
+travel inside that `link`, which the lite account's **owner** authority signs: the gateway
+creates the account with exactly those keys and repeats them in its answer, and a client reads
+the account back (`database_api.find_accounts`) before reporting success. A posting-signed link
+is `auth_failed`. Each DID gets one account: once a creation went out, a second `POST /graduate`
+is `not_eligible` naming the created account, whose link the client relays through `POST /l2`.
+Operator setup, once:
 
 1. Pick a creator account (any account; it need not be a pool member) and set
    `LITE_GATEWAY_CREATOR_ACCOUNT` / `LITE_GATEWAY_CREATOR_ACTIVE_WIF`. Fund it with HIVE (each

@@ -14,12 +14,14 @@ import {
 } from '@hiveio/lite-account';
 import type { GatewayConfig } from '../config';
 import { fail, GatewayError } from '../errors';
-import type {
-  L2RelayRequest,
-  L2TransactionInput,
-  RelayDeleteRequest,
-  RelayEditRequest,
-  RelayNewRequest
+import {
+  linkKeysSchema,
+  type L2RelayRequest,
+  type L2TransactionInput,
+  type LinkKeys,
+  type RelayDeleteRequest,
+  type RelayEditRequest,
+  type RelayNewRequest
 } from '../schema';
 
 type Cfg = Pick<GatewayConfig, 'chainId' | 'apps' | 'maxExpirationMinutes' | 'maxBodyBytes'>;
@@ -129,7 +131,8 @@ export const L2_MAX_OPERATIONS = 10;
 /**
  * A relayable L2 transaction: its one lite actor, its methods, the keys that signed it, the
  * roles its lite_account.update_authority operations edit (empty for any other transaction),
- * and the L2 digest (hex) its signatures cover.
+ * how many of its operations are lite_account links (owner-signed), and the L2 digest (hex) its
+ * signatures cover.
  */
 export type ValidatedL2 = {
   did: string;
@@ -137,6 +140,7 @@ export type ValidatedL2 = {
   methods: string[];
   signers: string[];
   authorityRoles: string[];
+  linkOps: number;
   digest: string;
 };
 
@@ -228,18 +232,22 @@ export function validateL2Relay(
   const isAuthorityOp = (op: L2Op): boolean => accountOp(op, [UPDATE_AUTHORITY_METHOD]);
   const actor = l2Actor(tx.operations.map((op) => opActor(op, accountOp(op, NAMED_ACCOUNT_METHODS))));
   const authorityRoles = tx.operations.filter(isAuthorityOp).map(authorityRole);
+  const linkOps = tx.operations.filter((op) => accountOp(op, [LINK_METHOD])).length;
   checkExpiration(tx.expiration, cfg.maxExpirationMinutes, nowMs);
-  return { ...actor, methods, ...l2Signers(raw, tx.signatures, cfg.chainId), authorityRoles };
+  return { ...actor, methods, ...l2Signers(raw, tx.signatures, cfg.chainId), authorityRoles, linkOps };
 }
 
-/** A graduation's link transaction: its lite actor and signers (as /l2 validates them) and the new L1 account. */
-export type ValidatedLink = ValidatedL2 & { account: string };
+/**
+ * A graduation's link transaction: its lite actor and signers (as /l2 validates them), the new
+ * L1 account and the keys it is created with.
+ */
+export type ValidatedLink = ValidatedL2 & { account: string; keys: LinkKeys };
 
 /**
- * POST /graduate's `tx`: exactly one lite_account `link { name, account }` under this
+ * POST /graduate's `tx`: exactly one lite_account `link { name, account, keys }` under this
  * deployment's account app id, then every check of POST /l2 with link as the only relayable
- * method (whatever limits.l2.apps lists). Whether `account` is a valid, free L1 name is the
- * caller's check.
+ * method (whatever limits.l2.apps lists). Whether `account` is a valid, free L1 name, the keys'
+ * grammar and the signers' authority are the caller's checks.
  */
 export function validateGraduationLink(
   tx: L2RelayRequest['tx'],
@@ -253,6 +261,9 @@ export function validateGraduationLink(
     fail('invalid_request', `tx must carry exactly one ${LINK_METHOD} operation`);
   const account = op.args.account;
   if (typeof account !== 'string') fail('invalid_request', `${LINK_METHOD} needs args.account`);
+  const keys = linkKeysSchema.safeParse(op.args.keys);
+  if (!keys.success)
+    fail('invalid_request', `${LINK_METHOD} needs args.keys = { owner, active, posting, memo } (public keys)`);
   const linkOnly = { ...cfg, l2: { ...cfg.l2, apps: { [cfg.apps.account]: [LINK_METHOD] } } };
-  return { ...validateL2Relay(tx, raw, linkOnly, nowMs), account };
+  return { ...validateL2Relay(tx, raw, linkOnly, nowMs), account, keys: keys.data };
 }

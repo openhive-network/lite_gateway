@@ -54,6 +54,17 @@ export async function takeGraduationSlot(
   });
 }
 
+/** The account the gateway created for `did` (its latest creation that went out), or undefined. */
+export async function createdAccount(db: Queryable, did: string): Promise<string | undefined> {
+  const rows = await db.query<{ account: string }>(
+    `SELECT account FROM lite_gateway.graduations
+      WHERE did = $1 AND create_trx_id IS NOT NULL AND NOT failed
+      ORDER BY attempted_at DESC LIMIT 1`,
+    [did]
+  );
+  return rows[0]?.account;
+}
+
 export async function markCreated(
   db: Queryable,
   id: string,
