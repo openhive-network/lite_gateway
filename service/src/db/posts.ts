@@ -14,7 +14,8 @@ export type PostRow = {
   parent_author: string | null;
   parent_permlink: string | null;
   attest_signer: string;
-  trx_id: string;
+  /** NULL while the post is booked and its broadcast not answered (bookPost). */
+  trx_id: string | null;
   created_at: Date;
   edited_at: Date | null;
   deleted_at: Date | null;
@@ -30,16 +31,36 @@ export type NewPost = {
   parentAuthor: string;
   parentPermlink: string;
   attestSigner: string;
-  trxId: string;
 };
 
-export async function recordPost(db: Queryable, p: NewPost): Promise<void> {
-  await db.query(
-    `INSERT INTO lite_gateway.posts (l1_author, permlink, did, kind, pool, parent_author, parent_permlink, attest_signer, trx_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-     ON CONFLICT (l1_author, permlink) DO NOTHING`,
-    [p.l1Author, p.permlink, p.did, p.kind, p.pool, p.parentAuthor, p.parentPermlink, p.attestSigner, p.trxId]
+/**
+ * Book a new post's permlink before its broadcast: false when (l1Author, permlink) already has
+ * a row, booked or broadcast. Complete the booking with markBroadcast, or give it back with
+ * dropBooking.
+ */
+export async function bookPost(db: Queryable, p: NewPost): Promise<boolean> {
+  const rows = await db.query(
+    `INSERT INTO lite_gateway.posts (l1_author, permlink, did, kind, pool, parent_author, parent_permlink, attest_signer)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+     ON CONFLICT (l1_author, permlink) DO NOTHING
+     RETURNING permlink`,
+    [p.l1Author, p.permlink, p.did, p.kind, p.pool, p.parentAuthor, p.parentPermlink, p.attestSigner]
   );
+  return rows.length > 0;
+}
+
+export async function markBroadcast(db: Queryable, l1Author: string, permlink: string, trxId: string): Promise<void> {
+  await db.query(
+    `UPDATE lite_gateway.posts SET trx_id = $3 WHERE l1_author = $1 AND permlink = $2 AND trx_id IS NULL`,
+    [l1Author, permlink, trxId]
+  );
+}
+
+export async function dropBooking(db: Queryable, l1Author: string, permlink: string): Promise<void> {
+  await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author = $1 AND permlink = $2 AND trx_id IS NULL`, [
+    l1Author,
+    permlink
+  ]);
 }
 
 export async function findPost(db: Queryable, l1Author: string, permlink: string): Promise<PostRow | undefined> {

@@ -331,21 +331,29 @@ class FakeGatewayDb implements Db {
       return [];
     }
     if (text.includes('INSERT INTO lite_gateway.posts')) {
-      const [l1_author, permlink, did, kind, pool, parent_author, parent_permlink, attest_signer, trx_id] =
-        params.map(String);
-      if (!this.posts.has(key))
-        this.posts.set(key, {
-          ...livePost(),
-          l1_author: l1_author ?? '',
-          permlink: permlink ?? '',
-          did: did ?? '',
-          kind: kind === 'root' ? 'root' : 'reply',
-          pool: pool ?? '',
-          parent_author: parent_author ?? '',
-          parent_permlink: parent_permlink ?? '',
-          attest_signer: attest_signer ?? '',
-          trx_id: trx_id ?? ''
-        });
+      if (this.posts.has(key)) return [];
+      const [l1_author, permlink, did, kind, pool, parent_author, parent_permlink, attest_signer] = params.map(String);
+      this.posts.set(key, {
+        ...livePost(),
+        l1_author: l1_author ?? '',
+        permlink: permlink ?? '',
+        did: did ?? '',
+        kind: kind === 'root' ? 'root' : 'reply',
+        pool: pool ?? '',
+        parent_author: parent_author ?? '',
+        parent_permlink: parent_permlink ?? '',
+        attest_signer: attest_signer ?? '',
+        trx_id: null
+      });
+      return rows([{ permlink }]);
+    }
+    const booked = this.posts.get(key)?.trx_id === null;
+    if (booked && text.includes('SET trx_id')) {
+      Object.assign(this.posts.get(key) ?? {}, { trx_id: String(params[2]) });
+      return [];
+    }
+    if (booked && text.includes('DELETE FROM lite_gateway.posts')) {
+      this.posts.delete(key);
       return [];
     }
     if (text.includes('FROM lite_gateway.posts')) {
@@ -765,6 +773,7 @@ class FakeQueueDb implements Db {
       });
       return rows([{ queue_id: queueId }]);
     }
+    if (text.includes('INSERT INTO lite_gateway.posts')) return rows([{ permlink: params[1] }]);
     if (text.includes('WHERE q.queue_id = $1')) return rows(entry ? [{ ...entry }] : []);
     if (entry && text.includes("SET state = 'done'") && entry.state !== 'done') {
       const previous = entry.state;
@@ -1131,6 +1140,43 @@ describe('a new post takes only a free permlink', () => {
     expect(calls.comments).to.have.length(1);
     expect(db.quotaTaken).to.equal(1);
     expect(db.relayed.digests.size).to.equal(1);
+    await app.close();
+  });
+
+  it('refuses a permlink another post booked while it waited for the slot, giving back slot and charge', async () => {
+    const { app, db, calls } = await relayApp(undefined);
+    db.authorities.register(OTHER);
+    const query = db.query;
+    db.query = async <R>(text: string, params: unknown[] = []): Promise<R[]> => {
+      if (text.includes('UPDATE lite_gateway.gateways AS g'))
+        db.posts.set(`gate1/${PERMLINK}`, { ...livePost(OTHER), trx_id: null });
+      return query<R>(text, params);
+    };
+    const res = await app.inject({ method: 'POST', url: '/reply', payload: newPostAt(PERMLINK, IDENTITY, REPLY) });
+    expect(res.statusCode).to.equal(409);
+    expect(res.json()).to.include({ code: 'permlink_taken' });
+    expect(calls.lookups).to.have.length(1);
+    expect(calls.comments).to.have.length(0);
+    expect(db.released).to.equal(true);
+    expect(db.refunds).to.equal(1);
+    expect(db.relayed.digests.size).to.equal(0);
+    expect(db.posts.get(`gate1/${PERMLINK}`)).to.include({ did: 'did:lite:calm-heron', trx_id: null });
+    await app.close();
+  });
+
+  it('answers not_found for an edit of a post booked but not yet broadcast', async () => {
+    const { app, calls } = await relayApp({ ...livePost(), trx_id: null });
+    const edit = buildLiteEditRequest({
+      identity: IDENTITY,
+      l1Author: 'gate1',
+      permlink: PERMLINK,
+      content: { ...REPLY, body: 'edited' },
+      chainId: MAINNET_CHAIN_ID
+    }).request;
+    const res = await app.inject({ method: 'POST', url: '/edit', payload: edit });
+    expect(res.statusCode).to.equal(404);
+    expect(res.json()).to.include({ code: 'not_found' });
+    expect(calls.comments).to.have.length(0);
     await app.close();
   });
 });

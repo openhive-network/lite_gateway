@@ -318,7 +318,7 @@ export function dequeueRequest(row: QueueRow, body: unknown, chainId: string, no
 
 /**
  * POST /queue/:id/post: the normal root path through the reserved gate, its permlink checked
- * again (another post may have taken it meanwhile). The queued attestation was recorded as
+ * again (another post may have taken it meanwhile) and booked once the slot is held. The queued attestation was recorded as
  * relayed when it was queued; a re-signed one is recorded now and given back when it does not
  * go out. A failed broadcast gives the slot back and leaves the entry ready until its window
  * ends, so the client may retry; its quota stays counted until then.
