@@ -24,7 +24,10 @@ the gateway service and by frontends such as Denser:
   (`GET /names/{name}/authority`) and the `update_authority` edits built from that answer:
   `enrollRoot` (owner = passkey root key + optional backup), `addDevice`, `renewDevice` and
   `removeDevice` (a device's posting key with `expires` / `meta`; removal is the sign-out shape
-  the device key may sign alone).
+  the device key may sign alone). The builders restate only members that are exactly a
+  `secp256k1` key member (`type`, string `value`, no `account`) or exactly an account member
+  (string `account`, no `type` / `value`), each with a positive integer `weight`; any other
+  member throws, naming the role and member index, and nothing is built.
 - `graduation`: `linkOp(name, account, keys)` (the lite_account `link` that carries the new L1
   account's public keys; sign it with the lite account's owner key), `readGraduation` and
   `graduate(gatewayUrl, { tx })`. The gateway creates the account with the keys of the signed
@@ -50,6 +53,9 @@ account or none, answers `permlink_taken`; change an existing post with an edit
 
 ## Release notes
 
+- 0.3.1: the authority builders refuse a malformed member of the read authority (an account
+  member carrying `type` / `value`, a non-string `account`, a non-`secp256k1` or value-less key
+  member, a non-positive or fractional `weight`) instead of restating it as an account member.
 - 0.3.0 (breaking): `linkOp(name, account, keys)` puts the new account's keys inside the signed
   `link`, which the owner key signs; `LiteGraduateRequest` is `{ tx }` (no `keys` /
   `memo_key`); `GraduationKeys.memo` is required; `LiteGraduated` carries `keys`.
