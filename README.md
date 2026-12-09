@@ -50,7 +50,9 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
   graduation.
 - **Graduates** lite accounts to L1 accounts (`GET /names/{name}/graduation`,
   `POST /graduate`) and keeps the account that creates them funded from the pool accounts'
-  rewards (see "Graduation" below). Off by default.
+  rewards (see "Graduation" below). Off by default. `GET /info` answers
+  `features.graduate_v2: true` on every build with the owner-signed `POST /graduate`, enabled or
+  not (availability: `GET /names/{name}/graduation`).
 - **Self-registers** each pool account as a gate (`register_gate`) on start, publishing this
   gateway's public URL with it (see "Public URL" below).
 - Serves its **OpenAPI** document at `/` for the haf_api_node Swagger UI, plus `/health` and

@@ -313,6 +313,11 @@ A lite account that earned enough through this gateway graduates to an L1 accoun
 operator's creator account (`LITE_GATEWAY_CREATOR_ACCOUNT`) creates it with keys the user's
 signer produced, and the lite account's `link` (lite_account) records which account it became.
 
+`GET /info` → `features.graduate_v2: true` says this gateway's `POST /graduate` takes the
+owner-signed `link` carrying the new keys in `args.keys`, sent as `{ tx }`, and repeats `keys` in
+its `202`. It describes the request shape only and is `true` whether or not graduation is
+enabled here: availability is `graduation_disabled` and `GET /names/{name}/graduation`.
+
 `GET /names/{name}/graduation` (404 `not_found` for an unknown lite name):
 
 ```json

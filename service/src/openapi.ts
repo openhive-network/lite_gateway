@@ -818,8 +818,14 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
                 tombstone_deletes: {
                   type: 'boolean',
                   description: 'a delete L1 refuses falls back to the attested tombstone (tombstone_attest_tx)'
+                },
+                graduate_v2: {
+                  type: 'boolean',
+                  description:
+                    'POST /graduate takes the owner-signed link with the new keys in args.keys as { tx } and answers keys in the 202. A protocol-shape flag, true whether or not graduation is enabled here: availability is graduation_disabled and GET /names/{name}/graduation'
                 }
-              }
+              },
+              required: ['graduate_v2']
             }
           }
         },
