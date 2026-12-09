@@ -87,7 +87,12 @@ export function registerInfoRoutes(app: FastifyInstance, deps: RelayDeps, spec: 
           max_operations: L2_MAX_OPERATIONS
         }
       },
-      features: { edits: cfg.enableEdits, deletes: cfg.enableEdits, tombstone_deletes: cfg.enableEdits }
+      features: {
+        edits: cfg.enableEdits,
+        deletes: cfg.enableEdits,
+        tombstone_deletes: cfg.enableEdits,
+        graduate_v2: true
+      }
     };
   };
   app.get('/info', info);

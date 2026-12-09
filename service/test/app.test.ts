@@ -103,6 +103,11 @@ describe('HTTP surface', () => {
       if (path === '/' || path === '/openapi.json') continue;
       expect(documented.has(path.replace(/:(\w+)/g, '{$1}')), `${path} is documented`).to.equal(true);
     }
+    const features = res.json<{
+      components: { schemas: { Info: { properties: { features: { required: string[]; properties: object } } } } };
+    }>().components.schemas.Info.properties.features;
+    expect(features.required).to.include('graduate_v2');
+    expect(features.properties).to.have.nested.property('graduate_v2.type', 'boolean');
     await app.close();
   });
   it('answers the v0 info contract and the health routes', async () => {
@@ -141,7 +146,8 @@ describe('HTTP surface', () => {
     expect(off.json<{ features: unknown }>().features).to.deep.equal({
       edits: false,
       deletes: false,
-      tombstone_deletes: false
+      tombstone_deletes: false,
+      graduate_v2: true
     });
     const bad = await app.inject({ method: 'POST', url: '/reply', payload: { attester: 'x' } });
     expect(bad.statusCode).to.equal(400);
