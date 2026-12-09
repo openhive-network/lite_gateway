@@ -89,6 +89,7 @@ default:
       - pnpm-lock.catalog-refreshed.yaml
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 lint:
   extends: .node_job
@@ -103,6 +104,7 @@ pnpm_catalog_check:
   stage: lint
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # ccc's .haf_app_lint_bash can't be included without HAF's data-preparation templates
 # (haf_app_testing.gitlab-ci.yml extends them), so this runs ccc's shellcheck directly.
@@ -121,6 +123,7 @@ lint_bash_scripts:
     when: always
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # Unit tests (package + service). The database integration test runs only when a
 # LITE_GATEWAY_TEST_DB_URL with db/install_app.sh applied is provided (see test_db below).
@@ -176,6 +179,7 @@ build_image:
       fi
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # End-to-end: hived + HAF + l2_framework + lite_account + reputation_tracker + lite_posts +
 # THIS image's gateway, in one testnet HAF container (tests/e2e/test_lite_gateway.py). The
@@ -223,6 +227,7 @@ test_e2e:
       - lite_gateway_e2e_report.xml
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 # Same test with --app-id overrides: a deployment can run in its own on-chain namespace.
 test_e2e_test_namespace:
@@ -251,6 +256,7 @@ test_e2e_test_namespace:
     - !reference [.npm_based_job_base, before_script]
   tags:
     - public-runner-docker
+    - $RUNNER_TRUST
 
 build_package:
   stage: build
