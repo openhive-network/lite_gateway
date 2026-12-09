@@ -61,8 +61,16 @@ export type AuthorityTxOptions = { app?: string; expiration?: string };
 /** A key and who holds it: `signer` is the signer origin a client routes signing requests to. */
 export type EnrolledKey = { key: string; signer: string; label?: string };
 
-function isKeyMember(m: AuthorityMemberView): m is AuthorityKeyMemberView {
-  return !('account' in m);
+function isKeyMember(m: object): m is AuthorityKeyMemberView {
+  return !('account' in m) && 'type' in m && m.type === 'secp256k1' && 'value' in m && typeof m.value === 'string';
+}
+
+function isAccountMember(m: object): m is AuthorityAccountMemberView {
+  return !('value' in m) && !('type' in m) && 'account' in m && typeof m.account === 'string';
+}
+
+function hasPositiveWeight(m: AuthorityMemberView): boolean {
+  return Number.isInteger(m.weight) && m.weight > 0;
 }
 
 function roleOf(current: LiteAuthorityView, name: string, role: string): AuthorityRoleView {
@@ -74,21 +82,36 @@ function roleOf(current: LiteAuthorityView, name: string, role: string): Authori
 
 /** The member restated exactly as lite_account stored it (a self-removal must match it field by field). */
 function keyMember(m: AuthorityKeyMemberView): KeyMember {
-  if (m.type !== 'secp256k1') throw new Error(`cannot restate a ${m.type} key member`);
-  const member: KeyMember = { member: { type: m.type, value: m.value }, weight: m.weight };
+  const member: KeyMember = { member: { type: 'secp256k1', value: m.value }, weight: m.weight };
   if (m.expires !== null) member.expires = m.expires;
   if (m.meta !== null) member.meta = m.meta;
   return member;
 }
 
-function accountAuths(view: AuthorityRoleView): JcsValue[] {
-  return view.members
-    .filter((m): m is AuthorityAccountMemberView => !isKeyMember(m))
-    .map((m) => ({ member: m.account, weight: m.weight }));
-}
+type RestatedMembers = { keys: KeyMember[]; accounts: JcsValue[] };
 
-function keyMembers(view: AuthorityRoleView): KeyMember[] {
-  return view.members.filter(isKeyMember).map(keyMember);
+/**
+ * Every member of `role` restated, refusing (before anything is built) a member that is not
+ * exactly a key member or exactly an account member with a positive integer weight: a crafted
+ * read must not slip a member the user never saw into what they sign.
+ */
+function restatedMembers(view: AuthorityRoleView, role: string): RestatedMembers {
+  if (!Array.isArray(view.members)) throw new Error(`the ${role} authority read has no member list`);
+  const restated: RestatedMembers = { keys: [], accounts: [] };
+  view.members.forEach((m: unknown, index) => {
+    const malformed = `${role} member ${index} is neither a secp256k1 key member nor an account member`;
+    if (typeof m !== 'object' || m === null) throw new Error(malformed);
+    if (isKeyMember(m)) {
+      if (!hasPositiveWeight(m)) throw new Error(`${role} member ${index} has no positive integer weight`);
+      restated.keys.push(keyMember(m));
+    } else if (isAccountMember(m)) {
+      if (!hasPositiveWeight(m)) throw new Error(`${role} member ${index} has no positive integer weight`);
+      restated.accounts.push({ member: m.account, weight: m.weight });
+    } else {
+      throw new Error(malformed);
+    }
+  });
+  return restated;
 }
 
 function requireMember(members: KeyMember[], name: string, key: string): void {
@@ -123,10 +146,10 @@ export type EnrollRootParams = AuthorityTxOptions & {
  * Sign with the current owner key(s).
  */
 export function enrollRoot(p: EnrollRootParams): L2SignedFields {
-  const owner = roleOf(p.current, p.name, 'owner');
+  const { accounts } = restatedMembers(roleOf(p.current, p.name, 'owner'), 'owner');
   const keys = [enrolled(p.rootKey, 'passkey')];
   if (p.backupKey) keys.push(enrolled(p.backupKey, 'backup'));
-  return authorityTx(p.name, 'owner', { weight_threshold: 1, key_auths: keys, account_auths: accountAuths(owner) }, p);
+  return authorityTx(p.name, 'owner', { weight_threshold: 1, key_auths: keys, account_auths: accounts }, p);
 }
 
 export type AddDeviceParams = AuthorityTxOptions & {
@@ -141,14 +164,14 @@ export type AddDeviceParams = AuthorityTxOptions & {
 /** Posting = the current posting members plus `deviceKey` (weight 1). Sign with an owner key. */
 export function addDevice(p: AddDeviceParams): L2SignedFields {
   const posting = roleOf(p.current, p.name, 'posting');
-  const keys = keyMembers(posting);
+  const { keys, accounts } = restatedMembers(posting, 'posting');
   if (keys.some((m) => m.member.value === p.deviceKey)) throw new Error(`${p.deviceKey} is already a posting key`);
   const device: KeyMember = { member: { type: 'secp256k1', value: p.deviceKey }, weight: 1, expires: p.expires };
   if (p.meta !== undefined) device.meta = p.meta;
   const authority = {
     weight_threshold: posting.weight_threshold,
     key_auths: [...keys, device],
-    account_auths: accountAuths(posting)
+    account_auths: accounts
   };
   return authorityTx(p.name, 'posting', authority, p);
 }
@@ -163,12 +186,12 @@ export type RenewDeviceParams = AuthorityTxOptions & {
 /** Posting restated with only `deviceKey`'s `expires` replaced. Sign with an owner key. */
 export function renewDevice(p: RenewDeviceParams): L2SignedFields {
   const posting = roleOf(p.current, p.name, 'posting');
-  const keys = keyMembers(posting);
+  const { keys, accounts } = restatedMembers(posting, 'posting');
   requireMember(keys, p.name, p.deviceKey);
   const authority = {
     weight_threshold: posting.weight_threshold,
     key_auths: keys.map((m) => (m.member.value === p.deviceKey ? { ...m, expires: p.expires } : m)),
-    account_auths: accountAuths(posting)
+    account_auths: accounts
   };
   return authorityTx(p.name, 'posting', authority, p);
 }
@@ -181,12 +204,12 @@ export type RemoveDeviceParams = AuthorityTxOptions & { name: string; current: L
  */
 export function removeDevice(p: RemoveDeviceParams): L2SignedFields {
   const posting = roleOf(p.current, p.name, 'posting');
-  const keys = keyMembers(posting);
+  const { keys, accounts } = restatedMembers(posting, 'posting');
   requireMember(keys, p.name, p.deviceKey);
   const authority = {
     weight_threshold: posting.weight_threshold,
     key_auths: keys.filter((m) => m.member.value !== p.deviceKey),
-    account_auths: accountAuths(posting)
+    account_auths: accounts
   };
   return authorityTx(p.name, 'posting', authority, p);
 }

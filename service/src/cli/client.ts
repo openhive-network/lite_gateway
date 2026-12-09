@@ -7,25 +7,30 @@
  *   node dist/client.mjs availability  --gateway URL --name NAME
  *   node dist/client.mjs health        --gateway URL
  *   node dist/client.mjs reply         --gateway URL --identity FILE --name NAME --parent AUTHOR/PERMLINK --body TEXT
- *                                      [--title T] [--tags a,b] [--pool P]
+ *                                      [--title T] [--tags a,b] [--pool P] [--sign-with FILE] [--save-request FILE]
  *   node dist/client.mjs post          --gateway URL --identity FILE --name NAME --category CAT --title T --body TEXT
- *                                      [--tags a,b] [--pool P] [--expiration-min M] [--no-wait]
+ *                                      [--tags a,b] [--pool P] [--expiration-min M] [--no-wait] [--sign-with FILE]
  *   node dist/client.mjs queue-status  --gateway URL --id QUEUE_ID
  *   node dist/client.mjs queue-cancel  --gateway URL --id QUEUE_ID
  *   node dist/client.mjs edit          --gateway URL --identity FILE --name NAME --l1-author A --permlink P
  *                                      --parent-permlink Y [--parent-author X] --body TEXT [--title T] [--tags a,b]
+ *                                      [--sign-with FILE] [--save-request FILE]
  *   node dist/client.mjs delete        --gateway URL --identity FILE --name NAME --l1-author A --permlink P
- *                                      --parent-permlink Y [--parent-author X]
+ *                                      --parent-permlink Y [--parent-author X] [--sign-with FILE]
+ *                                      [--tombstone-sign-with FILE] [--save-request FILE]
  *   node dist/client.mjs l2            --gateway URL --identity FILE --name NAME --method M --args JSON
- *                                      [--app APP] [--actor DID] [--other-key] [--save-tx FILE]
+ *                                      [--app APP] [--actor DID] [--other-key | --sign-with FILE] [--save-tx FILE]
  *   node dist/client.mjs l2            --gateway URL --tx FILE
  *   node dist/client.mjs authority     --gateway URL --name NAME
  *   node dist/client.mjs authority-edit --gateway URL --identity FILE --name NAME
  *                                      --action enroll-root|add-device|renew-device|remove-device --key FILE
  *                                      [--sign-with owner|posting|FILE] [--expires-in-s S] [--label L]
+ *   node dist/client.mjs authority-edit --gateway URL --identity FILE --name NAME
+ *                                      --action set --role ROLE --authority JSON [--sign-with owner|posting|FILE]
  *   node dist/client.mjs graduation    --gateway URL --name NAME
  *   node dist/client.mjs graduate      --gateway URL --identity FILE --name NAME --keys FILE
  *                                      [--account ACCOUNT] [--key-prefix STM] [--save-tx FILE] [--expiration-min M]
+ *                                      [--sign-with owner|posting|FILE]
  *
  * A root post whose gate slot is taken is queued by the gateway: `post` then prints the ticket
  * ({ code: 'queued', queue_id, due_at, state, position }) as one JSON line on stderr and waits
@@ -37,10 +42,15 @@
  * edit/delete name the post's parent as it was posted: --parent-author is omitted for a root
  * post, whose --parent-permlink is its category. delete also signs the tombstone attestation,
  * and its output's `mode` says whether L1 deleted the comment or the gateway tombstoned it.
+ * reply/post/edit/delete sign with the identity's posting key, or with the key in a
+ * { publicKey, wif } FILE (--sign-with: another key of the account's posting authority, or
+ * none of it); delete's --tombstone-sign-with signs the tombstone attestation with another key.
+ * reply/edit/delete --save-request writes the request body sent to FILE (to send it again).
  *
  * `l2` signs ONE operation `M` with `args.actor` = did:lite:NAME (or --actor) plus the --args
- * JSON with the identity's posting key (--other-key: a fresh key instead) under the gateway's
- * first relayed app (GET /info limits.l2.apps, or --app) and relays it through POST /l2;
+ * JSON with the identity's posting key (--other-key: a fresh key instead; --sign-with: the key
+ * in a FILE) under the gateway's first relayed app (GET /info limits.l2.apps, or --app) and
+ * relays it through POST /l2;
  * --save-tx writes the signed transaction to FILE, and `--tx FILE` relays such a file again.
  *
  * `authority` prints GET /names/NAME/authority. `authority-edit` reads it and builds the
@@ -48,12 +58,15 @@
  * created on first use): the root key for enroll-root, a device's posting key otherwise
  * (add-device/renew-device: expires in --expires-in-s, default 86400). It signs with the
  * identity's owner or posting key or the key in a FILE (--sign-with; default: owner, and the
- * --key itself for remove-device, the sign-out) and relays it through POST /l2.
+ * --key itself for remove-device, the sign-out) and relays it through POST /l2. `--action set`
+ * replaces --role's authority with the --authority JSON ({ weight_threshold, key_auths,
+ * account_auths }) as given.
  *
  * `graduation` prints GET /names/NAME/graduation. `graduate` signs lite_account `link` { NAME,
- * --account (default NAME) } with the identity's posting key and POSTs it to /graduate with the
- * public keys of --keys, a { owner, active, posting, memo } file of { publicKey, wif } pairs
- * created on first use with --key-prefix (the chain's public-key prefix, STM on mainnet).
+ * --account (default NAME), keys } with the identity's owner key (--sign-with: its posting key
+ * or a FILE's instead) and POSTs it to /graduate; keys are the public keys of --keys, a
+ * { owner, active, posting, memo } file of { publicKey, wif } pairs created on first use with
+ * --key-prefix (the chain's public-key prefix, STM on mainnet).
  * --save-tx writes the signed link, which `l2 --tx` relays again when link_trx_id is null.
  *
  * `health` prints GET /health (also its 503 body) and exits 1 unless `status` is `ok`.
@@ -74,6 +87,7 @@ import {
   generateKeyPair,
   graduate as postGraduate,
   l2Expiration,
+  l2SignedFields,
   linkOp,
   LiteRelayError,
   readGraduation,
@@ -83,6 +97,7 @@ import {
   renewDevice,
   signL2Operations,
   signL2Transaction,
+  updateAuthorityOp,
   waitForLiteQueue,
   type CommentContent,
   type JcsValue,
@@ -148,6 +163,14 @@ function loadIdentity(file: string, name: string): LiteIdentity {
 function saveIdentity(file: string, identity: LiteIdentity): void {
   writeFileSync(file, JSON.stringify(identity, null, 2));
   chmodSync(file, 0o600);
+}
+
+/** The identity as it signs posts: its posting key, or the key file named by `option` instead. */
+function signingAs(identity: LiteIdentity, opts: Map<string, string>, option = 'sign-with'): LiteIdentity {
+  const file = opts.get(option);
+  if (file === undefined) return identity;
+  const key = loadKey(file);
+  return { ...identity, postingPublicKey: key.publicKey, postingWif: key.wif };
 }
 
 const infoSchema = z.object({
@@ -252,7 +275,7 @@ async function newPost(kind: 'reply' | 'root', gateway: string, opts: Map<string
   const expiration = expirationMinutes(opts);
   const sign = (gateAccount: string) =>
     buildLiteReplyRequest({
-      identity,
+      identity: signingAs(identity, opts),
       gateAccount,
       chainId: info.chain_id,
       comment,
@@ -266,9 +289,17 @@ async function newPost(kind: 'reply' | 'root', gateway: string, opts: Map<string
   return { sign, gateAccount: next.account, posted };
 }
 
+/** --save-request: the request body as sent, for a caller that sends it again. */
+function saveRequest(opts: Map<string, string>, request: unknown): void {
+  const saveTo = opts.get('save-request');
+  if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(request));
+}
+
 async function reply(gateway: string, opts: Map<string, string>): Promise<Relayed> {
   const post = await newPost('reply', gateway, opts);
-  const result = await postJson(`${gateway}/reply`, post.sign(post.gateAccount), relayOkSchema);
+  const request = post.sign(post.gateAccount);
+  saveRequest(opts, request);
+  const result = await postJson(`${gateway}/reply`, request, relayOkSchema);
   post.posted(result);
   return result;
 }
@@ -318,7 +349,7 @@ async function existingPost(gateway: string, opts: Map<string, string>) {
   const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
   const info = infoSchema.parse(await getJson(`${gateway}/info`));
   return {
-    identity,
+    identity: signingAs(identity, opts),
     l1Author: need(opts, 'l1-author'),
     permlink: need(opts, 'permlink'),
     parentAuthor: opts.get('parent-author') ?? '',
@@ -341,15 +372,22 @@ async function edit(gateway: string, opts: Map<string, string>): Promise<Relayed
       tags: tagsOf(opts)
     }
   });
+  saveRequest(opts, built.request);
   return postJson(`${gateway}/edit`, built.request, relayOkSchema);
 }
 
 async function remove(gateway: string, opts: Map<string, string>) {
-  const built = buildLiteDeleteRequest(await existingPost(gateway, opts));
-  return postJson(`${gateway}/delete`, built.request, relayDeletedSchema);
+  const post = await existingPost(gateway, opts);
+  const { request } = buildLiteDeleteRequest(post);
+  if (opts.has('tombstone-sign-with')) {
+    const identity = signingAs(post.identity, opts, 'tombstone-sign-with');
+    request.tombstone_attest_tx = buildLiteDeleteRequest({ ...post, identity }).request.tombstone_attest_tx;
+  }
+  saveRequest(opts, request);
+  return postJson(`${gateway}/delete`, request, relayDeletedSchema);
 }
 
-/** Sign one operation as the identity (or with a fresh key: --other-key) and relay it, or relay a saved tx (--tx). */
+/** Sign one operation as the identity (or --other-key, --sign-with) and relay it, or relay a saved tx (--tx). */
 async function l2(gateway: string, opts: Map<string, string>) {
   const saved = opts.get('tx');
   if (saved !== undefined) {
@@ -365,7 +403,7 @@ async function l2(gateway: string, opts: Map<string, string>) {
     method: need(opts, 'method'),
     args: { ...args, actor: opts.get('actor') ?? `did:lite:${identity.name}` }
   };
-  const wif = opts.has('other-key') ? generateKeyPair().wif : identity.postingWif;
+  const wif = opts.has('other-key') ? generateKeyPair().wif : signingAs(identity, opts).postingWif;
   const tx = signL2Operations([op], wif, app, l2Expiration(10), info.chain_id);
   const saveTo = opts.get('save-tx');
   if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(tx));
@@ -386,6 +424,14 @@ function loadKey(file: string): KeyFile {
 
 const CLI_SIGNER = 'lite-gateway-client';
 
+const authoritySchema = z.object({
+  weight_threshold: z.number(),
+  key_auths: z.array(
+    z.object({ member: z.object({ type: z.literal('secp256k1'), value: z.string() }), weight: z.number() })
+  ),
+  account_auths: z.array(jcsValueSchema)
+});
+
 /** GET /names/NAME/authority; the gateway's error body (e.g. not_found) on failure. */
 async function authority(gateway: string, name: string) {
   try {
@@ -395,14 +441,37 @@ async function authority(gateway: string, name: string) {
   }
 }
 
+/** --sign-with owner|posting|FILE: the identity's owner or posting key, or the key in FILE. */
+function identityWif(identity: LiteIdentity, signWith: string): string {
+  return signWith === 'owner'
+    ? identity.ownerWif
+    : signWith === 'posting'
+      ? identity.postingWif
+      : loadKey(signWith).wif;
+}
+
 /** Build --action's update_authority from the current authority, sign it (--sign-with) and relay it. */
 async function authorityEdit(gateway: string, opts: Map<string, string>) {
   const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
   const info = infoSchema.parse(await getJson(`${gateway}/info`));
   const current = await readAuthority(gateway, identity.name);
   const action = need(opts, 'action');
-  const key = loadKey(need(opts, 'key'));
   const tx = { app: info.apps.account, expiration: l2Expiration(10) };
+  const signWith = opts.get('sign-with') ?? (action === 'remove-device' ? need(opts, 'key') : 'owner');
+  const wif = identityWif(identity, signWith);
+  const relay = (fields: L2SignedFields) =>
+    postJson(
+      `${gateway}/l2`,
+      { tx: signL2Transaction(fields, info.chain_id, [wif]), client_id: `cli:${identity.postingPublicKey}` },
+      l2RelayedSchema
+    );
+  if (action === 'set') {
+    const authority = authoritySchema.parse(JSON.parse(need(opts, 'authority')));
+    return relay(
+      l2SignedFields(tx.app, [updateAuthorityOp(identity.name, need(opts, 'role'), authority)], tx.expiration)
+    );
+  }
+  const key = loadKey(need(opts, 'key'));
   const base = { name: identity.name, current, ...tx };
   const expires = l2Expiration(Number(opts.get('expires-in-s') ?? '86400') / 60);
   const label = opts.get('label');
@@ -419,11 +488,7 @@ async function authorityEdit(gateway: string, opts: Map<string, string>) {
   } else {
     throw new Error(`unknown --action ${action}`);
   }
-  const signWith = opts.get('sign-with') ?? (action === 'remove-device' ? need(opts, 'key') : 'owner');
-  const wif =
-    signWith === 'owner' ? identity.ownerWif : signWith === 'posting' ? identity.postingWif : loadKey(signWith).wif;
-  const signed = signL2Transaction(fields, info.chain_id, [wif]);
-  return postJson(`${gateway}/l2`, { tx: signed, client_id: `cli:${identity.postingPublicKey}` }, l2RelayedSchema);
+  return relay(fields);
 }
 
 const accountKeysSchema = z.object({
@@ -455,29 +520,29 @@ async function graduation(gateway: string, name: string) {
   }
 }
 
-/** Sign the identity's link to --account and POST /graduate with the --keys public keys. */
+/** Sign the identity's link to --account with the --keys public keys (--sign-with) and POST /graduate. */
 async function graduateCommand(gateway: string, opts: Map<string, string>) {
   const identity = loadIdentity(need(opts, 'identity'), need(opts, 'name'));
   const info = infoSchema.parse(await getJson(`${gateway}/info`));
   const keys = loadAccountKeys(need(opts, 'keys'), opts.get('key-prefix') ?? 'STM');
   const account = opts.get('account') ?? identity.name;
-  const tx = signL2Operations(
-    [linkOp(identity.name, account)],
-    identity.postingWif,
-    info.apps.account,
-    l2Expiration(expirationMinutes(opts) ?? 10),
-    info.chain_id
-  );
-  const saveTo = opts.get('save-tx');
-  if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(tx));
   const publicKeys = {
     owner: keys.owner.publicKey,
     active: keys.active.publicKey,
     posting: keys.posting.publicKey,
     memo: keys.memo.publicKey
   };
+  const tx = signL2Operations(
+    [linkOp(identity.name, account, publicKeys)],
+    identityWif(identity, opts.get('sign-with') ?? 'owner'),
+    info.apps.account,
+    l2Expiration(expirationMinutes(opts) ?? 10),
+    info.chain_id
+  );
+  const saveTo = opts.get('save-tx');
+  if (saveTo !== undefined) writeFileSync(saveTo, JSON.stringify(tx));
   try {
-    return await postGraduate(gateway, { tx, keys: publicKeys });
+    return await postGraduate(gateway, { tx });
   } catch (error) {
     return relayErrorBody(error);
   }

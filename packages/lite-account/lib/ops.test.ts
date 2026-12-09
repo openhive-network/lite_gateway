@@ -9,6 +9,7 @@ import {
   LITE_ACCOUNT_APP,
   LITE_POSTS_APP,
   registerAccountOp,
+  registerGateOp,
   signL2Transaction,
   singleKeyAuthority,
   unsignedL2Transaction
@@ -68,6 +69,13 @@ describe('L2 operation builders', () => {
     expect(liteBridgeMarker('brave-otter-4823')).to.deep.equal({
       attester: 'brave-otter-4823',
       alg: 'lite-comment-v1'
+    });
+  });
+  it('builds register_gate with gateway_url only when a URL is given', () => {
+    expect(registerGateOp('gate1')).to.deep.equal({ method: 'register_gate', args: { account: 'gate1' } });
+    expect(registerGateOp('gate1', 'https://api.hive.blog/lite-gateway-api')).to.deep.equal({
+      method: 'register_gate',
+      args: { account: 'gate1', gateway_url: 'https://api.hive.blog/lite-gateway-api' }
     });
   });
 });

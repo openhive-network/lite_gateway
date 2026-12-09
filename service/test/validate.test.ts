@@ -2,16 +2,24 @@ import {
   attestPostOp,
   contentHash,
   generateKeyPair,
+  type JcsObject,
   l2Expiration,
   l2SignedFields,
+  linkOp,
   MAINNET_CHAIN_ID,
   retractPostOp,
+  signL2Operations,
   signL2Transaction,
   tombstoneContent
 } from '@hiveio/lite-account';
 import { describe, expect, it } from 'vitest';
 import { GatewayError } from '../src/errors';
-import { signedGateAccount, validateRetract, validateTombstoneAttest } from '../src/relay/validate';
+import {
+  signedGateAccount,
+  validateGraduationLink,
+  validateRetract,
+  validateTombstoneAttest
+} from '../src/relay/validate';
 
 const cfg = {
   chainId: MAINNET_CHAIN_ID,
@@ -73,20 +81,18 @@ describe('validateTombstoneAttest', () => {
     retract_tx: retract('brave-otter', 'gate1', 're-alice-abc', key.wif)
   };
   const hash = contentHash(tombstone, MAINNET_CHAIN_ID);
-  const check = (tx: ReturnType<typeof attest> | undefined, signer = key.publicKey) =>
-    validateTombstoneAttest({ ...base, tombstone_attest_tx: tx }, tombstone, signer, cfg, NOW);
+  const check = (tx: ReturnType<typeof attest> | undefined) =>
+    validateTombstoneAttest({ ...base, tombstone_attest_tx: tx }, tombstone, cfg, NOW);
 
-  it('accepts an attestation of the tombstone by the retracting key, and its absence', () => {
-    expect(() => check(attest('re-alice-abc', hash))).not.to.throw();
-    expect(() => check(undefined)).not.to.throw();
+  it('returns the signer of an attestation of the tombstone, any key, and undefined without one', () => {
+    expect(check(attest('re-alice-abc', hash))).to.equal(key.publicKey);
+    const otherKey = generateKeyPair();
+    expect(check(attest('re-alice-abc', hash, otherKey.wif))).to.equal(otherKey.publicKey);
+    expect(check(undefined)).to.equal(undefined);
   });
-  it('answers invalid_request for other content, another post or another key', () => {
+  it('answers invalid_request for other content or another post', () => {
     const otherContent = contentHash({ ...tombstone, body: 'not the tombstone' }, MAINNET_CHAIN_ID);
-    for (const tx of [
-      attest('re-alice-abc', otherContent),
-      attest('re-alice-other', hash),
-      attest('re-alice-abc', hash, generateKeyPair().wif)
-    ]) {
+    for (const tx of [attest('re-alice-abc', otherContent), attest('re-alice-other', hash)]) {
       expect(() => check(tx))
         .to.throw(GatewayError)
         .with.property('code', 'invalid_request');
@@ -105,5 +111,46 @@ describe('signedGateAccount', () => {
     };
     expect(signedGateAccount({ ...tx, version: 1 })).to.equal('gate2');
     expect(signedGateAccount({ ...tx, operations: [{ method: 'attest_post', args: {} }] })).to.equal(undefined);
+  });
+});
+
+describe('validateGraduationLink', () => {
+  const key = generateKeyPair();
+  const keys = {
+    owner: generateKeyPair().publicKey,
+    active: generateKeyPair().publicKey,
+    posting: generateKeyPair().publicKey,
+    memo: generateKeyPair().publicKey
+  };
+  const linkCfg = {
+    chainId: MAINNET_CHAIN_ID,
+    apps: cfg.apps,
+    maxExpirationMinutes: 60,
+    l2: { apps: {}, rate: { max: 1, windowMs: 1000 }, authorityRate: { max: 1, windowMs: 1000 } }
+  };
+  const signed = (args: JcsObject) => {
+    const tx = signL2Operations(
+      [{ method: 'link', args }],
+      key.wif,
+      'lite_account',
+      l2Expiration(10, NOW),
+      MAINNET_CHAIN_ID
+    );
+    return validateGraduationLink(tx, { ...tx }, linkCfg, NOW);
+  };
+
+  it('returns the new account and the keys the signed link carries, counted as a link', () => {
+    const v = signed(linkOp('alice', 'alice-l1', keys).args);
+    expect(v).to.include({ did: 'did:lite:alice', account: 'alice-l1', linkOps: 1 });
+    expect(v.keys).to.deep.equal(keys);
+    expect(v.signers).to.deep.equal([key.publicKey]);
+  });
+
+  it('answers invalid_request for a link without all four keys, or with others', () => {
+    const { memo: _memo, ...three } = keys;
+    for (const bad of [undefined, three, { ...keys, extra: keys.memo }, { ...keys, owner: 'not-a-key' }]) {
+      const args = { name: 'alice', account: 'alice-l1', ...(bad === undefined ? {} : { keys: bad }) };
+      expect(() => signed(args)).to.throw(GatewayError, /args\.keys/);
+    }
   });
 });

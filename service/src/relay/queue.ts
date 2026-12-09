@@ -14,18 +14,24 @@ import {
   pruneEntries,
   refreshDueAt,
   reserveFreeGates,
+  type EndedEntry,
   type QueueRow
 } from '../db/root-queue';
+import type { RelayedDigest } from '../db/relayed-digests';
 import { fail } from '../errors';
 import { relayNewRequestSchema, type RelayNewRequest } from '../schema';
+import { recordRelayed, relayedDigest, releaseDigests, requireNotRelayed } from './replay';
 import {
   admitNew,
+  admitPost,
   broadcastNew,
-  consumeNewQuota,
+  chargeNew,
   recordNew,
+  refundNew,
   relayClaimed,
   relayNew,
   requireCaptcha,
+  requirePolicy,
   type AdmittedNew,
   type RelayDeps,
   type RelayOk
@@ -110,18 +116,29 @@ function secondsUntil(at: Date, nowMs = Date.now()): number {
   return Math.max(1, Math.ceil((at.getTime() - nowMs) / 1000));
 }
 
+/** The replay-store key of a queued request's attestation, recorded when it was queued. */
+function queuedDigest(request: unknown, chainId: string): RelayedDigest {
+  return relayedDigest(relayNewRequestSchema.parse(request).attest_tx, chainId);
+}
+
+/** Give back the charge of an entry that ended without a post: its quota and its attestation's digest. */
+async function refundEntry(tx: Queryable, chainId: string, entry: EndedEntry): Promise<void> {
+  await refundQuota(tx, entry.did, 'root');
+  await releaseDigests(tx, [queuedDigest(entry.request, chainId)]);
+}
+
 /**
  * One scheduling pass over a pool: expire entries whose reservation or wait ran out (their
- * quota refunded), then reserve every free gate for the oldest queued entries.
+ * charge refunded), then reserve every free gate for the oldest queued entries.
  */
 async function schedulePool(deps: RelayDeps, pool: string): Promise<void> {
   const { cfg } = deps;
   const expired = await deps.db.withTransaction(async (tx) => {
     await lockPool(tx, pool);
-    const dids = await expireEntries(tx, pool, cfg.rootQueue.maxWaitS);
-    for (const did of dids) await refundQuota(tx, did, 'root');
+    const entries = await expireEntries(tx, pool, cfg.rootQueue.maxWaitS);
+    for (const entry of entries) await refundEntry(tx, cfg.chainId, entry);
     await reserveFreeGates(tx, pool, cfg.rootIntervalS, cfg.rootQueue.signWindowS);
-    return dids.length;
+    return entries.length;
   });
   if (expired > 0) deps.log.info({ pool, expired }, 'root queue entries expired');
 }
@@ -166,14 +183,16 @@ async function enqueue(deps: RelayDeps, a: AdmittedNew, req: RelayNewRequest): P
 
 /**
  * A root post (POST /post): relayed at once when its gate's root slot is free; queued when
- * it is taken (keeping its quota until it is posted, cancelled or expires); pool_busy when the
- * queue is full, the wait too long, or the queue is off (LITE_GATEWAY_ROOT_QUEUE_DEPTH=0).
+ * it is taken (keeping its charge -- quota and attestation digest -- until it is posted,
+ * cancelled or expires); pool_busy when the queue is full, the wait too long, or the queue is
+ * off (LITE_GATEWAY_ROOT_QUEUE_DEPTH=0). Admitted and charged as relayNew admits and charges.
  */
 export async function relayRootPost(deps: RelayDeps, req: RelayNewRequest, ip: string): Promise<RelayOk | RelayQueued> {
   if (deps.cfg.rootQueue.depth === 0) return relayNew(deps, req, 'root', ip);
   const admitted = await admitNew(deps, req, 'root');
   await requireCaptcha(deps, req, ip);
-  await consumeNewQuota(deps, admitted.did, 'root');
+  await requirePolicy(deps, req, admitted);
+  await chargeNew(deps, admitted);
   let claim: Claim;
   let queued: RelayQueued | undefined;
   try {
@@ -182,12 +201,12 @@ export async function relayRootPost(deps: RelayDeps, req: RelayNewRequest, ip: s
     claim = await claimGateway(deps.db, admitted.gate.account, 'root', deps.cfg.rootIntervalS);
     if (!claim.claimed) queued = await enqueue(deps, admitted, req);
   } catch (error) {
-    await refundQuota(deps.db, admitted.did, 'root');
+    await refundNew(deps, admitted);
     throw error;
   }
   if (claim.claimed) return relayClaimed(deps, admitted, req, claim.previous);
   if (queued) return queued;
-  await refundQuota(deps.db, admitted.did, 'root');
+  await refundNew(deps, admitted);
   return fail('pool_busy', `${admitted.gate.account} posted a root too recently`, claim.availableInS);
 }
 
@@ -298,17 +317,30 @@ export function dequeueRequest(row: QueueRow, body: unknown, chainId: string, no
 }
 
 /**
- * POST /queue/:id/post: the normal root path through the reserved gate. A failed broadcast
- * gives the slot back and leaves the entry ready until its window ends, so the client may
- * retry; its quota stays counted until then.
+ * POST /queue/:id/post: the normal root path through the reserved gate, its permlink checked
+ * again (another post may have taken it meanwhile) and booked once the slot is held. The queued attestation was recorded as
+ * relayed when it was queued; a re-signed one is recorded now and given back when it does not
+ * go out. A failed broadcast gives the slot back and leaves the entry ready until its window
+ * ends, so the client may retry; its quota stays counted until then.
  */
 export async function postQueued(deps: RelayDeps, queueId: string, body: unknown): Promise<RelayOk> {
   const row = await currentEntry(deps, queueId);
   const req = dequeueRequest(row, body, deps.cfg.chainId, Date.now());
-  const admitted = await admitNew(deps, req, 'root');
-  const claim = await claimGateway(deps.db, admitted.gate.account, 'root', deps.cfg.rootIntervalS, queueId);
-  if (!claim.claimed) fail('pool_busy', `${admitted.gate.account} posted a root too recently`, claim.availableInS);
-  const trxId = await broadcastNew(deps, admitted, req, claim.previous);
+  const admitted = await admitPost(deps, req, 'root');
+  const resigned =
+    admitted.digest.digest === queuedDigest(row.request, deps.cfg.chainId).digest ? [] : [admitted.digest];
+  await requireNotRelayed(deps.db, resigned);
+  await requirePolicy(deps, req, admitted);
+  await deps.db.withTransaction((tx) => recordRelayed(tx, resigned));
+  let trxId: string;
+  try {
+    const claim = await claimGateway(deps.db, admitted.gate.account, 'root', deps.cfg.rootIntervalS, queueId);
+    if (!claim.claimed) fail('pool_busy', `${admitted.gate.account} posted a root too recently`, claim.availableInS);
+    trxId = await broadcastNew(deps, admitted, req, claim.previous);
+  } catch (error) {
+    await releaseDigests(deps.db, resigned);
+    throw error;
+  }
   const ok = await recordNew(deps, admitted, req, trxId);
   const left = await markDone(deps.db, queueId, trxId, ok.permlink);
   if (left !== 'ready')
@@ -316,13 +348,13 @@ export async function postQueued(deps: RelayDeps, queueId: string, body: unknown
   return ok;
 }
 
-/** DELETE /queue/:id: cancel a queued or ready entry, refund its quota and hand a reserved gate on. */
+/** DELETE /queue/:id: cancel a queued or ready entry, refund its charge and hand a reserved gate on. */
 export async function cancelQueued(deps: RelayDeps, queueId: string): Promise<LiteQueueEntry> {
   const row = await currentEntry(deps, queueId);
   const cancelled = await deps.db.withTransaction(async (tx) => {
-    const did = await cancelEntry(tx, queueId);
-    if (did) await refundQuota(tx, did, 'root');
-    return did !== undefined;
+    const entry = await cancelEntry(tx, queueId);
+    if (entry) await refundEntry(tx, deps.cfg.chainId, entry);
+    return entry !== undefined;
   });
   if (!cancelled)
     fail('queue_not_ready', `the queued post is ${(await findEntry(deps.db, queueId))?.state ?? row.state}`);

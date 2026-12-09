@@ -4,6 +4,7 @@ import { formatAsset, nai } from '../chain/amounts';
 import type { L1, L1Account } from '../chain/l1';
 import { graduationAvailable, type CreatorKey } from '../config';
 import {
+  createdAccount,
   dropGraduation,
   markCreated,
   markFailed,
@@ -12,11 +13,14 @@ import {
   type GraduationPath
 } from '../db/graduations';
 import { liteLinkedAccount, liteNameExists } from '../db/haf';
+import type { RelayedDigest } from '../db/relayed-digests';
 import { fail, GatewayError, shortErrorMessage } from '../errors';
-import { broadcastL2, requireSignerAuthority } from '../relay/l2';
+import { requireSignerAuthority } from '../relay/authority';
+import { broadcastL2 } from '../relay/l2';
+import { recordRelayed, releaseDigests, requireNotRelayed } from '../relay/replay';
 import { requireNotBanned, type RelayDeps } from '../relay/service';
 import { validateGraduationLink, type ValidatedLink } from '../relay/validate';
-import type { GraduateRequest } from '../schema';
+import type { GraduateRequest, LinkKeys } from '../schema';
 import type { GraduationMetrics } from './metrics';
 import type { GraduationPolicy } from './policy';
 
@@ -28,22 +32,20 @@ export type Graduated = {
   create_trx_id: string;
   link_trx_id: string | null;
   path: GraduationPath;
+  keys: LinkKeys;
 };
-
-type NewAccountKeys = { owner: string; active: string; posting: string; memo: string };
 
 function singleKey(key: string) {
   return { weight_threshold: 1, account_auths: {}, key_auths: { [key]: 1 } };
 }
 
-/** The new account's keys: the memo key is memo_key, else keys.memo, else the posting key. */
-function accountKeys(req: GraduateRequest, prefix: string): NewAccountKeys {
-  const keys = { ...req.keys, memo: req.memo_key ?? req.keys.memo ?? req.keys.posting };
+/** The new account's keys as the signed link carries them, each a public key of this chain. */
+function accountKeys(keys: LinkKeys, prefix: string): LinkKeys {
   for (const [role, key] of Object.entries(keys)) {
     try {
       decodePublicKey(key, prefix);
     } catch (error) {
-      fail('invalid_request', `keys.${role}: ${error instanceof Error ? error.message : 'not a public key'}`);
+      fail('invalid_request', `link args.keys.${role}: ${error instanceof Error ? error.message : 'not a public key'}`);
     }
   }
   return keys;
@@ -58,7 +60,7 @@ function createOp(
   path: GraduationPath,
   creator: string,
   account: string,
-  keys: NewAccountKeys,
+  keys: LinkKeys,
   did: string,
   fee: bigint
 ): operation {
@@ -98,12 +100,30 @@ function broadcastFailure(error: unknown): GatewayError {
   );
 }
 
-/** The checks that cost nothing: who signed, whether the DID may graduate, whether the name is free. */
-async function admit(deps: GraduationDeps, v: ValidatedLink): Promise<void> {
+/** The link transaction's replay-store key. */
+function linkDigest(req: GraduateRequest, v: ValidatedLink): RelayedDigest {
+  return { digest: v.digest, app: req.tx.app, expiration: req.tx.expiration };
+}
+
+/**
+ * The checks that cost nothing: who signed (the owner authority, as for any link), whether the
+ * link was relayed before, whether the DID may graduate (once: not linked, and no account
+ * created for it here), whether the name is free.
+ */
+async function admit(deps: GraduationDeps, v: ValidatedLink, link: RelayedDigest): Promise<void> {
   await requireSignerAuthority(deps, v);
+  await requireNotRelayed(deps.db, [link]);
   await requireNotBanned(deps, v.did);
   const linked = await liteLinkedAccount(deps.db, v.name);
   if (linked !== undefined) fail('not_eligible', `${v.name} already graduated to ${linked}`);
+  const created = await createdAccount(deps.db, v.did);
+  if (created !== undefined)
+    throw new GatewayError(
+      'not_eligible',
+      `${v.name} already graduated to ${created}; relay the link`,
+      undefined,
+      created
+    );
   const eligibility = await deps.policy.eligible(v.did);
   if (!eligibility.eligible) fail('not_eligible', `${v.name} may not graduate here (${eligibility.reason})`);
   if (!isValidHiveAccountName(v.account)) fail('name_invalid', `${v.account} is not a valid Hive account name`);
@@ -128,9 +148,25 @@ async function creatorPath(
 }
 
 /**
- * POST /graduate: validate the link transaction as /l2 does, check the policy, the name, the
- * DID's hourly attempt and the daily cap, then create the account (claimed credit first, paid
- * otherwise), delegate RC to it and relay the link through a gate. Nothing is broadcast unless
+ * Relay the link through a gate, recorded in the replay store first (replayed if it was
+ * relayed meanwhile) and given back when the broadcast fails, so the client can relay the same
+ * transaction through /l2.
+ */
+async function relayLink(deps: GraduationDeps, raw: Record<string, unknown>, link: RelayedDigest): Promise<string> {
+  await recordRelayed(deps.db, [link]);
+  try {
+    return (await broadcastL2(deps, deps.cfg.apps.account, raw)).trxId;
+  } catch (error) {
+    await releaseDigests(deps.db, [link]);
+    throw error;
+  }
+}
+
+/**
+ * POST /graduate: validate the link transaction as /l2 does (owner-signed), check the policy,
+ * the DID's single creation, the name, the DID's hourly attempt and the daily cap, then create
+ * the account with the keys the link carries (claimed credit first, paid otherwise), delegate
+ * RC to it and relay the link through a gate. Nothing is broadcast unless
  * every check passed; a failed creation broadcasts nothing else. A failed RC delegation or link
  * is logged and the account is still answered (`link_trx_id: null`: the client relays the same
  * tx through /l2).
@@ -144,8 +180,9 @@ export async function graduate(
   const creator = cfg.creator;
   if (!creator || !graduationAvailable(cfg)) fail('graduation_disabled', 'this gateway does not graduate accounts');
   const v = validateGraduationLink(req.tx, raw, cfg);
-  const keys = accountKeys(req, l1.addressPrefix);
-  await admit(deps, v);
+  const keys = accountKeys(v.keys, l1.addressPrefix);
+  const link = linkDigest(req, v);
+  await admit(deps, v, link);
   const existing = await l1.accounts([v.account, creator.account]);
   if (existing.has(v.account)) fail('name_taken', `${v.account} is an existing Hive account`);
 
@@ -192,7 +229,7 @@ export async function graduate(
 
   let linkTrxId: string | null = null;
   try {
-    linkTrxId = (await broadcastL2(deps, cfg.apps.account, raw)).trxId;
+    linkTrxId = await relayLink(deps, raw, link);
   } catch (error) {
     log.error(
       { err: error, did: v.did, account: v.account },
@@ -206,5 +243,5 @@ export async function graduate(
     // the account exists either way: a policy's bookkeeping failure must not turn it into an error
     log.error({ err: error, did: v.did, account: v.account }, 'graduation: the policy failed to record it');
   }
-  return { ok: true, account: v.account, create_trx_id: createTrxId, link_trx_id: linkTrxId, path };
+  return { ok: true, account: v.account, create_trx_id: createTrxId, link_trx_id: linkTrxId, path, keys };
 }

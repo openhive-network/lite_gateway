@@ -40,7 +40,7 @@ table in the HAF repo lists the remaining open ones.
 
 - A bridged comment can only be edited or deleted by the L1 account that posted it, so every
   post is bound to its gate account for life.
-  - `posts(l1_author, permlink, did, attest_signer)` records the binding and the device key.
+  - `posts(l1_author, permlink, did, attest_signer)` records the binding and, for information only, the key that attested it: edits and deletes check the lite account's posting authority, not that key.
   - Retiring an account from the pool (`gateways.accepts_new = false`) keeps its key and its
     edit/delete duty; `enabled = false` (key removed) makes its posts read-only.
   - A client that posted through gateway A cannot edit through gateway B
@@ -112,12 +112,69 @@ Settled with the plan's D1–D5 (§6, §5.0a; Eric Frias, 2026-10-25/26):
   attempt per DID per hour, the 5 HIVE working balance, the `lite_graduation` marker in
   `json_metadata`.
 
+## Relayed payloads are checked by the chain's resolver (2026-11-24)
+
+Eric Frias, lite_gateway#31:
+
+- Every lite-signed payload the gateway relays (`/reply`, `/post`, `/edit`, `/delete` with its
+  tombstone attestation, `/l2`, `/graduate`) is checked against the lite account's authority
+  **by calling l2_framework's `l2.resolve_authority`** with the recovered keys at
+  lite_account's head block (`service/src/relay/authority.ts`), not by a TypeScript copy of
+  the rule. The chain app is the validator; a stricter gateway refuses what the chain
+  accepts, a looser one wastes broadcasts. Account members, thresholds and expiry therefore
+  follow lite_account's resolver as it evolves.
+- A post belongs to its lite account (`posts.did`), not to a key: `attest_signer` is kept as
+  information only. Any shortfall is `auth_failed`, before anything is broadcast or counted.
+- The resolver runs as its caller, so `db/install_app.sh` grants the service role what the
+  resolver and lite_account's resolver read; a change to what they read needs a grant here.
+- A first post's `register_tx` is still validated by the package alone (nothing is indexed
+  yet); a later post of an account this gateway registered but lite_account has not indexed
+  answers `relay_unavailable` + `retry_after_s` rather than going out unchecked.
+
+## A new post only creates its permlink; a signed transaction is relayed once (2026-12-08)
+
+Eric Frias, lite_gateway#34 (the overwrite and the replay fixed together, one relay path):
+
+- hived applies a `comment_operation` on an existing (author, permlink) with the same parent
+  as an edit, so `/reply`, `/post` and a dequeued root post refuse (`permlink_taken`) any
+  permlink of the gate this gateway booked (live, of any lite account, or deleted) and any
+  comment of the gate on chain. The chain is read from `lite_posts.bridge_posts` first and
+  from hived's `database_api.find_comments` otherwise: lite_posts indexes only gate comments
+  carrying a bridge marker, so it can prove a permlink taken but never free. Edits go through
+  `/edit` only.
+- This replaces "replays are not the gateway's business" (`/l2`): every lite-signed
+  transaction a relay route broadcasts (attestations, retractions, tombstone attestations,
+  `/l2` transactions, the graduation link) is keyed by its L2 digest in
+  `lite_gateway.relayed_digests`; a repeat answers `replayed` (409) before anything is counted
+  or broadcast. The digest is recorded in the database transaction that charges the relay
+  (quota, `/l2` window) and released on every path that gives the charge back (failed
+  broadcast, busy gate, queue entry cancelled or expired), so an honest retry of a failed
+  relay is not a replay. Rows live until the transaction's `expiration`. `nonce` is not a
+  replay protection; the unsigned `register_tx` is not keyed. A new relay route must record
+  and release its digests the same way.
+- A new post's checks run in this order: gate and validation, authority, permlink, replay
+  store, CAPTCHA, ban and registration (the identity row is the first write), quota with the
+  digest, gate slot, broadcast.
+
+## The owner-signed link carries the graduated account's keys; one creation per DID (2026-12-08)
+
+Eric Frias, lite_gateway#35 with lite_account#18 (the chain app is the authority; the gateway
+produces the shape it accepts):
+
+- `link { name, account, keys: { owner, active, posting, memo } }` is signed by the lite
+  account's **owner** authority, on `/graduate` and on `/l2` alike (`relay/authority.ts`). A
+  device's posting key no longer decides the keys of the account the lite name moves to.
+- `POST /graduate` is `{ tx, client_id? }` only: the account is created with the keys of the
+  signed link and the 202 repeats them; a client reads the account back before reporting
+  success. Keys beside the link are refused, not ignored.
+- One creation per DID: a `lite_gateway.graduations` row whose creation went out
+  (`create_trx_id`, not failed) makes the next `POST /graduate` `not_eligible`, naming the
+  account (`account` in the error body) so the client relays the link through `/l2`. A refused
+  creation does not count. Proposed, not confirmed: refusing rather than relaying the link
+  alone.
+
 ## Still open
 
-- Authority lookups against the lite_account app for edits and deletes (lets any current
-  posting key edit, not only the attesting device key). `POST /l2` already checks a relayed
-  transaction against the actor's current, unexpired keys (direct key members only): posting,
-  or the edited role's editors for `lite_account.update_authority`.
 - Tiered pools: modelled as several pools; promotion rules not written.
 - CAPTCHA provider for the public deployment (Turnstile implemented; hCaptcha would be a
   second `CaptchaVerifier`).

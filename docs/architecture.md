@@ -20,6 +20,7 @@ browser (@hiveio/lite-account)             lite_gateway service                 
 | `schema.ts`                        | zod shape checks for the three request bodies                                                                                 |
 | `relay/validate.ts`                | semantics: wraps the package's pure `validateLiteReply`; `retract_post` validation                                            |
 | `relay/service.ts`                 | the orchestration: gate binding, ban, registration policy, quota, slot claim, broadcast, bookkeeping, compensation on failure |
+| `relay/authority.ts`               | the one authority check of every relay route (`l2.resolve_authority`), and the editor roles of an `update_authority`          |
 | `relay/l2.ts`                      | `POST /l2`: signer check against the op's editor authorities, per-DID windows, gate slot, one `custom_json`                   |
 | `relay/queue.ts`                   | the root-post queue: enqueue, due-time estimate, scheduling pass and timer, dequeue, cancel                                   |
 | `db/gateways.ts`                   | pool table, atomic slot claim/release, "next account"                                                                         |
@@ -27,7 +28,7 @@ browser (@hiveio/lite-account)             lite_gateway service                 
 | `db/posts.ts`                      | what we relayed, for edit/delete ownership                                                                                    |
 | `db/root-queue.ts`                 | `root_queue` rows: atomic state transitions, gate reservations                                                                |
 | `db/l2-relays.ts`                  | `l2_relays`: relayed L2 transactions, the per-DID rate windows per budget (atomic take / complete / drop)                     |
-| `db/haf.ts`                        | reads from the HAF apps and views (a lite account's current, unexpired authority; `authority_view`)                           |
+| `db/haf.ts`                        | reads from the HAF apps and views (`l2.resolve_authority` at lite_account's head block; `authority_view`)                     |
 | `chain/*`                          | wax chain, bridged comment / delete transactions, `register_gate`                                                             |
 | `captcha.ts`                       | `CaptchaVerifier` interface; `none`, Cloudflare Turnstile                                                                     |
 | `routes/*`, `app.ts`, `openapi.ts` | the HTTP surface                                                                                                              |
@@ -89,17 +90,31 @@ derives from blocks, so it is never rewound. The service connects as `lite_gatew
 with read grants on the app schemas. It depends on the apps being installed in the same
 database (the installer tolerates their absence; `/health` reports `degraded`).
 
-## Security model (unchanged from v0)
+## Security model
 
 - The service never holds lite keys. It verifies that the attestation recovers to a key in
   the posting authority being registered (first post) and re-derives the content hash over
   the exact bytes it will post, so it cannot put words in a user's mouth without breaking
   the attestation. A relayed L2 transaction (`POST /l2`) is broadcast as received, after its
   signatures were checked against the actor's current authority in `lite_account` (posting, or
-  the edited role's editors for `update_authority`; expired members do not count). The gateway
-  does not judge an authority edit's member set: `lite_account` does.
-- The gate accounts' **posting** keys are the only secrets; they can post and vote as the
-  gate but not move funds.
+  the edited role's editors for `update_authority`, owner for `link`; expired members do not
+  count). The gateway does not judge an authority edit's member set: `lite_account` does.
+- Graduation (`POST /graduate`) creates an L1 account only with the keys carried inside the
+  lite account's owner-signed `link`, and answers with them; neither a relay in front of the
+  gateway nor the gateway can substitute keys without breaking that signature, and lite_account
+  links the lite name only to an account created with them. One account per DID: a creation
+  recorded in `lite_gateway.graduations` refuses the next.
+- Secrets: the gate accounts' **posting** keys, which can post and vote as the gate but not
+  move funds; and, when graduation is configured, the **creator account's active key**
+  (`LITE_GATEWAY_CREATOR_ACTIVE_WIF`). That key has active authority over the creator and,
+  through the creator's `account_auths` entry on each pool account's active authority, over
+  every pool account. Whoever controls the service process can therefore spend the creator's
+  HIVE and claimed-account credits, transfer, convert and power down every pool account's
+  funds, and replace their active and posting authorities and memo keys (not their owner
+  keys). The daily cap, the per-DID rules and the treasury's fixed
+  destination bound what the service does on its own, not what a compromised process can do:
+  keep the creator's balance near the treasury buffer, and the process and its environment
+  as protected as an active key.
 - Abuse brakes: in-process IP/client rate limit (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT` /
   `_WINDOW_S`), per-identity daily quota, bans (`identities.banned_at`, set by an operator
   for now), CAPTCHA at registration, and for `POST /l2` an app/method allow-list

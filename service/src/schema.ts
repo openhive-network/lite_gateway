@@ -72,18 +72,21 @@ export const relayDeleteRequestSchema = z.object({
 /** A public key in the chain's text form (prefix + base58); the prefix and checksum are checked at use. */
 const publicKeySchema = z.string().regex(/^[A-Z]{3}[1-9A-HJ-NP-Za-km-z]{45,55}$/, 'expected a public key');
 
-/** POST /graduate: the lite account's signed link transaction and the new account's public keys. */
-export const graduateRequestSchema = z.object({
-  tx: l2RelayRequestSchema.shape.tx,
-  keys: z.object({
-    owner: publicKeySchema,
-    active: publicKeySchema,
-    posting: publicKeySchema,
-    memo: publicKeySchema.optional()
-  }),
-  memo_key: publicKeySchema.optional(),
-  client_id: z.string().max(128).optional()
-});
+/** lite_account `link`'s args.keys: the public keys the graduated L1 account is created with. */
+export const linkKeysSchema = z
+  .object({ owner: publicKeySchema, active: publicKeySchema, posting: publicKeySchema, memo: publicKeySchema })
+  .strict();
+
+/**
+ * POST /graduate: the lite account's signed link transaction, which carries the new account's
+ * keys. Strict: keys beside the signed link are refused, never used.
+ */
+export const graduateRequestSchema = z
+  .object({
+    tx: l2RelayRequestSchema.shape.tx,
+    client_id: z.string().max(128).optional()
+  })
+  .strict("the new account's keys belong in the signed link (tx.operations[0].args.keys), not beside it");
 
 export type RelayNewRequest = z.infer<typeof relayNewRequestSchema>;
 export type RelayEditRequest = z.infer<typeof relayEditRequestSchema>;
@@ -91,3 +94,4 @@ export type RelayDeleteRequest = z.infer<typeof relayDeleteRequestSchema>;
 export type L2TransactionInput = z.infer<typeof l2TransactionSchema>;
 export type L2RelayRequest = z.infer<typeof l2RelayRequestSchema>;
 export type GraduateRequest = z.infer<typeof graduateRequestSchema>;
+export type LinkKeys = z.infer<typeof linkKeysSchema>;

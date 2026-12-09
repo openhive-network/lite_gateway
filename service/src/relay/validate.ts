@@ -14,12 +14,14 @@ import {
 } from '@hiveio/lite-account';
 import type { GatewayConfig } from '../config';
 import { fail, GatewayError } from '../errors';
-import type {
-  L2RelayRequest,
-  L2TransactionInput,
-  RelayDeleteRequest,
-  RelayEditRequest,
-  RelayNewRequest
+import {
+  linkKeysSchema,
+  type L2RelayRequest,
+  type L2TransactionInput,
+  type LinkKeys,
+  type RelayDeleteRequest,
+  type RelayEditRequest,
+  type RelayNewRequest
 } from '../schema';
 
 type Cfg = Pick<GatewayConfig, 'chainId' | 'apps' | 'maxExpirationMinutes' | 'maxBodyBytes'>;
@@ -71,7 +73,7 @@ function checkExpiration(expiration: string, maxMinutes: number, nowMs: number):
 
 /**
  * A delete: `retract_post { author, l1_author, permlink }` under the posts app, signed once by
- * the lite account. Returns the signer; the caller compares it with the key that attested the post.
+ * the lite account. Returns the signer; whether it satisfies the authority is the caller's check.
  */
 export function validateRetract(req: RelayDeleteRequest, cfg: Cfg, nowMs = Date.now()): string {
   const tx = req.retract_tx;
@@ -95,18 +97,18 @@ export function validateRetract(req: RelayDeleteRequest, cfg: Cfg, nowMs = Date.
 
 /**
  * A delete's optional tombstone_attest_tx: one attest_post by the attester for this
- * (l1_author, permlink) over the tombstone content, signed by the key that signed retract_tx.
- * Any mismatch is invalid_request: it is an attachment to the delete, not a post of its own.
+ * (l1_author, permlink) over the tombstone content. Returns its signer (undefined without one),
+ * whose authority is the caller's check. Any mismatch is invalid_request: it is an attachment
+ * to the delete, not a post of its own.
  */
 export function validateTombstoneAttest(
   req: RelayDeleteRequest,
   tombstone: CommentContent,
-  retractSigner: string,
   cfg: Cfg,
   nowMs = Date.now()
-): void {
+): string | undefined {
   const tx = req.tombstone_attest_tx;
-  if (!tx) return;
+  if (!tx) return undefined;
   let validated: ValidatedReply;
   try {
     validated = validateLiteReply(
@@ -119,8 +121,7 @@ export function validateTombstoneAttest(
   }
   if (validated.permlink !== req.permlink)
     fail('invalid_request', 'tombstone_attest_tx: attest_post.permlink must equal permlink');
-  if (validated.signer !== retractSigner)
-    fail('invalid_request', 'tombstone_attest_tx must be signed by the key that signed retract_tx');
+  return validated.signer;
 }
 
 /** Caps on a relayed L2 transaction (POST /l2): its JSON text and its operation count. */
@@ -128,10 +129,20 @@ export const L2_MAX_TX_BYTES = 16 * 1024;
 export const L2_MAX_OPERATIONS = 10;
 
 /**
- * A relayable L2 transaction: its one lite actor, its methods, the keys that signed it, and
- * the roles its lite_account.update_authority operations edit (empty for any other transaction).
+ * A relayable L2 transaction: its one lite actor, its methods, the keys that signed it, the
+ * roles its lite_account.update_authority operations edit (empty for any other transaction),
+ * how many of its operations are lite_account links (owner-signed), and the L2 digest (hex) its
+ * signatures cover.
  */
-export type ValidatedL2 = { did: string; name: string; methods: string[]; signers: string[]; authorityRoles: string[] };
+export type ValidatedL2 = {
+  did: string;
+  name: string;
+  methods: string[];
+  signers: string[];
+  authorityRoles: string[];
+  linkOps: number;
+  digest: string;
+};
 
 type L2Op = L2RelayRequest['tx']['operations'][number];
 
@@ -173,7 +184,11 @@ function authorityRole(op: L2Op): string {
   return role;
 }
 
-function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: string): string[] {
+function l2Signers(
+  raw: Record<string, unknown>,
+  signatures: string[],
+  chainId: string
+): { signers: string[]; digest: string } {
   if (signatures.length === 0) fail('auth_failed', 'the transaction carries no signature');
   const { signatures: _signatures, ...signedFields } = raw;
   let digest: string;
@@ -184,7 +199,7 @@ function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: 
     throw error;
   }
   try {
-    return [...new Set(signatures.map((sig) => recoverPublicKey(digest, sig)))];
+    return { signers: [...new Set(signatures.map((sig) => recoverPublicKey(digest, sig)))], digest };
   } catch (error) {
     return fail('auth_failed', error instanceof Error ? error.message : 'unrecoverable signature');
   }
@@ -192,8 +207,9 @@ function l2Signers(raw: Record<string, unknown>, signatures: string[], chainId: 
 
 /**
  * The checks of POST /l2 that need no database: caps, the app/method allow-list, one did:lite
- * actor, expiration, and the signer keys recovered over the digest of `raw` -- the transaction
- * exactly as received and as it will be broadcast (`tx` is its schema-checked view). Whether
+ * actor, expiration, and the signer keys recovered over the digest of `raw` (also returned, the
+ * replay-store key) -- the transaction exactly as received and as it will be broadcast (`tx` is
+ * its schema-checked view). Whether
  * those keys satisfy the actor's authorities is checked against lite_account afterwards.
  */
 export function validateL2Relay(
@@ -216,18 +232,22 @@ export function validateL2Relay(
   const isAuthorityOp = (op: L2Op): boolean => accountOp(op, [UPDATE_AUTHORITY_METHOD]);
   const actor = l2Actor(tx.operations.map((op) => opActor(op, accountOp(op, NAMED_ACCOUNT_METHODS))));
   const authorityRoles = tx.operations.filter(isAuthorityOp).map(authorityRole);
+  const linkOps = tx.operations.filter((op) => accountOp(op, [LINK_METHOD])).length;
   checkExpiration(tx.expiration, cfg.maxExpirationMinutes, nowMs);
-  return { ...actor, methods, signers: l2Signers(raw, tx.signatures, cfg.chainId), authorityRoles };
+  return { ...actor, methods, ...l2Signers(raw, tx.signatures, cfg.chainId), authorityRoles, linkOps };
 }
 
-/** A graduation's link transaction: its lite actor and signers (as /l2 validates them) and the new L1 account. */
-export type ValidatedLink = ValidatedL2 & { account: string };
+/**
+ * A graduation's link transaction: its lite actor and signers (as /l2 validates them), the new
+ * L1 account and the keys it is created with.
+ */
+export type ValidatedLink = ValidatedL2 & { account: string; keys: LinkKeys };
 
 /**
- * POST /graduate's `tx`: exactly one lite_account `link { name, account }` under this
+ * POST /graduate's `tx`: exactly one lite_account `link { name, account, keys }` under this
  * deployment's account app id, then every check of POST /l2 with link as the only relayable
- * method (whatever limits.l2.apps lists). Whether `account` is a valid, free L1 name is the
- * caller's check.
+ * method (whatever limits.l2.apps lists). Whether `account` is a valid, free L1 name, the keys'
+ * grammar and the signers' authority are the caller's checks.
  */
 export function validateGraduationLink(
   tx: L2RelayRequest['tx'],
@@ -241,6 +261,9 @@ export function validateGraduationLink(
     fail('invalid_request', `tx must carry exactly one ${LINK_METHOD} operation`);
   const account = op.args.account;
   if (typeof account !== 'string') fail('invalid_request', `${LINK_METHOD} needs args.account`);
+  const keys = linkKeysSchema.safeParse(op.args.keys);
+  if (!keys.success)
+    fail('invalid_request', `${LINK_METHOD} needs args.keys = { owner, active, posting, memo } (public keys)`);
   const linkOnly = { ...cfg, l2: { ...cfg.l2, apps: { [cfg.apps.account]: [LINK_METHOD] } } };
-  return { ...validateL2Relay(tx, raw, linkOnly, nowMs), account };
+  return { ...validateL2Relay(tx, raw, linkOnly, nowMs), account, keys: keys.data };
 }

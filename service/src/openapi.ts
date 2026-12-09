@@ -100,6 +100,7 @@ const relayError = {
         'bad_signature',
         'rate_limited',
         'permlink_taken',
+        'replayed',
         'broadcast_failed',
         'relay_unavailable',
         'pool_busy',
@@ -133,6 +134,11 @@ const relayError = {
       type: 'integer',
       description:
         "present with pool_busy (seconds until the account's slot frees), a per-DID rate_limited of /l2 or /graduate, and daily_cap"
+    },
+    account: {
+      type: 'string',
+      description:
+        'present with a /graduate not_eligible for a DID this gateway already created an account for: that account'
     }
   }
 };
@@ -218,31 +224,38 @@ const graduationStatus = {
 
 const publicKey = { type: 'string', description: "a public key in the chain's format (STM... on mainnet)" };
 
+const linkKeys = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['owner', 'active', 'posting', 'memo'],
+  properties: { owner: publicKey, active: publicKey, posting: publicKey, memo: publicKey }
+};
+
 const graduateRequest = {
   type: 'object',
-  required: ['tx', 'keys'],
+  additionalProperties: false,
+  required: ['tx'],
   properties: {
     tx: {
       ...l2Transaction,
       description:
-        "exactly one lite_account link { name, account } under this gateway's account app id, signed by the lite account's posting key"
+        "exactly one lite_account link { name, account, keys: { owner, active, posting, memo } } under this gateway's account app id, signed by the lite account's owner authority; the account is created with exactly these keys"
     },
-    keys: {
-      type: 'object',
-      required: ['owner', 'active', 'posting'],
-      properties: { owner: publicKey, active: publicKey, posting: publicKey, memo: publicKey }
-    },
-    memo_key: { ...publicKey, description: 'the memo key (else keys.memo, else keys.posting)' },
     client_id: { type: 'string', maxLength: 128 }
   }
 };
 
 const graduated = {
   type: 'object',
-  required: ['ok', 'account', 'create_trx_id', 'link_trx_id', 'path'],
+  required: ['ok', 'account', 'create_trx_id', 'link_trx_id', 'path', 'keys'],
   properties: {
     ok: { type: 'boolean', enum: [true] },
     account: { type: 'string' },
+    keys: {
+      ...linkKeys,
+      description:
+        'the keys the account was created with; compare them with the signed link and read the account back (database_api.find_accounts) before reporting success'
+    },
     create_trx_id: { type: 'string' },
     link_trx_id: {
       type: ['string', 'null'],
@@ -293,7 +306,8 @@ const errorResponses = {
     content: { 'application/json': { schema: ref('RelayError') } }
   },
   '403': {
-    description: 'banned identity or not the post owner',
+    description:
+      "auth_failed (the signatures do not satisfy the lite account's authority), banned identity or not the post owner",
     content: { 'application/json': { schema: ref('RelayError') } }
   },
   '404': {
@@ -301,7 +315,7 @@ const errorResponses = {
     content: { 'application/json': { schema: ref('RelayError') } }
   },
   '409': {
-    description: 'wrong gateway account, name or permlink taken',
+    description: 'wrong gateway account, name or permlink taken, or replayed (the L2 transaction was relayed before)',
     content: { 'application/json': { schema: ref('RelayError') } }
   },
   '429': {
@@ -333,11 +347,32 @@ const relayResponses = {
 
 const jsonBody = (schema: string) => ({ required: true, content: { 'application/json': { schema: ref(schema) } } });
 
+/** How every relay route treats a lite-signed transaction it relayed before. */
+const REPLAY_RULE =
+  'A signed L2 transaction is relayed once: one whose digest (what its signatures cover) this gateway relayed before ' +
+  'is refused with 409 replayed until its expiration, before anything is counted or broadcast; the nonce does not ' +
+  'protect against replay, it only makes two otherwise identical transactions differ. A relay that did not go out ' +
+  '(a failed broadcast) does not count, so the same transaction may be sent again.';
+
+/** How every relay route decides that signatures satisfy a lite account's authority. */
+const AUTHORITY_RULE =
+  "An authority is checked as the chain apps check it (l2_framework's l2.resolve_authority as of lite_account's head " +
+  'block): the weights of the signing key members against the threshold, key members whose expires has passed not ' +
+  'counting, an account member counting when its own authority of the same role is satisfied (at most 4 levels deep). ' +
+  'Every shortfall is auth_failed, checked before anything is broadcast or counted. ' +
+  REPLAY_RULE;
+
 const NEW_POST_DESCRIPTION =
   'Validates the L2 transactions (attest_post signed by the lite posting key over the exact content; an unsigned ' +
-  "register_account on the first post), checks the identity's daily quota and the gate account's posting interval, " +
+  "register_account on the first post), checks that an existing account's attest_post signers satisfy its posting " +
+  'authority (auth_failed) and answers relay_unavailable + retry_after_s for an account registered moments ago that ' +
+  'lite_account has not indexed yet. The permlink must be free: one this gateway booked (live, whoever owns it -- the ' +
+  'owner edits through /edit -- or deleted) or any comment of the gate account on chain is permlink_taken (hived ' +
+  'would apply the comment as an edit). Then the replay store, the CAPTCHA of a first post, ban and registration ' +
+  "policy (the first step that writes: the identity row), the identity's daily quota and the gate account's posting interval; " +
   'then broadcasts comment + custom_jsons as one L1 transaction signed by the gate account named in attest_post.l1_author. ' +
-  "That account must be one of this gateway's (GET /gates/next tells the client which to sign for).";
+  "That account must be one of this gateway's (GET /gates/next tells the client which to sign for). " +
+  AUTHORITY_RULE;
 
 export function buildOpenApi(publicUrl: string): Record<string, unknown> {
   return {
@@ -357,7 +392,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['info'],
           summary: 'What this gateway serves',
           description:
-            'Chain id, app namespace, pools, CAPTCHA policy and limits. gate_account is the account to sign a reply for right now.',
+            'Chain id, app namespace, pools, CAPTCHA policy and limits. gate_account is the account to sign a reply for right now; ' +
+            'gate_accounts are every pool account of this gateway (the L1 authors of the posts it can edit and delete).',
           responses: { '200': { description: 'ok', content: { 'application/json': { schema: ref('Info') } } } }
         }
       },
@@ -492,7 +528,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay an edit of a bridged post',
           description:
-            'Re-posts the comment with new content and a new attestation, from the same gate account (L1 identifies a comment by author + permlink). lite_posts treats it as a new version, current once attested. Must be signed by the key that attested the post. 501 when the operator turned edits off (LITE_GATEWAY_ENABLE_EDITS=false).',
+            "Re-posts the comment with new content and a new attestation, from the same gate account (L1 identifies a comment by author + permlink). lite_posts treats it as a new version, current once attested. attest_post must be signed by keys satisfying the attester's posting authority (auth_failed), not necessarily the key that attested the post; the post must be that attester's (not_owner). 501 when the operator turned edits off (LITE_GATEWAY_ENABLE_EDITS=false). " +
+            AUTHORITY_RULE,
           requestBody: jsonBody('RelayEditRequest'),
           responses: {
             ...relayResponses,
@@ -508,7 +545,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a delete of a bridged post',
           description:
-            "delete_comment by the gate plus the lite account's signed retract_post. hived refuses to delete a comment with replies, with net-positive votes, or after payout; then the gateway falls back to ONE transaction that blank-edits the comment to the tombstone content (title '', body '[deleted]', tags [], same parent; the json_metadata marker says deleted: true) carrying the same retract_post and, if sent, tombstone_attest_tx, so the tombstone is the lite account's attested version. Without tombstone_attest_tx the tombstone lands unattested. `mode` says which path was taken. 501 when the operator turned deletes off (LITE_GATEWAY_ENABLE_EDITS=false).",
+            "delete_comment by the gate plus the lite account's signed retract_post. hived refuses to delete a comment with replies, with net-positive votes, or after payout; then the gateway falls back to ONE transaction that blank-edits the comment to the tombstone content (title '', body '[deleted]', tags [], same parent; the json_metadata marker says deleted: true) carrying the same retract_post and, if sent, tombstone_attest_tx, so the tombstone is the lite account's attested version. Without tombstone_attest_tx the tombstone lands unattested. `mode` says which path was taken. retract_tx and tombstone_attest_tx must each be signed by keys satisfying the owner's posting authority (auth_failed); they may be different keys. 501 when the operator turned deletes off (LITE_GATEWAY_ENABLE_EDITS=false). " +
+            AUTHORITY_RULE,
           requestBody: jsonBody('RelayDeleteRequest'),
           responses: {
             ...relayResponses,
@@ -525,7 +563,8 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['relay'],
           summary: 'Relay a lite-signed L2 transaction (e.g. lite_social ops)',
           description:
-            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, a current authority of that lite account in lite_account (auth_failed): posting for a social operation and a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). Direct key members whose expires is at or before lite_account's head block time do not count. All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). Replays are not the gateway's business: the same tx relayed twice is broadcast twice and the app's receipt rejects the duplicate.",
+            "Broadcasts ONE custom_json with id = tx.app, required_posting_auths = [a gate account of the default pool] and json = the received tx re-serialised (JSON.stringify of the parsed object: same fields, same key order; the L2 signatures cover the JCS form of the signed fields, so re-serialisation does not change the digest). Only apps and methods in limits.l2.apps of GET /info are relayed (app_not_relayed / method_not_relayed). Every operation's args.actor must be the same did:lite DID (for lite_account.update_authority and link the actor is did:lite:<args.name>; mixed_actors; a did:hive actor is wrong_signer: L1 accounts broadcast their own custom_json), and the signatures must satisfy, per operation, an authority of that lite account (auth_failed): posting for a social operation, owner for a link; for update_authority the edited role's editor roles (owner for owner and posting, the declared editors for an app-defined role), and for role posting also posting itself (lite_account then applies only a self-removal). All of this is checked before anything is broadcast. At most 16 KiB and 10 operations (too_large). Rate limited per client (the relay brake) and per actor DID: update_authority transactions against limits.l2.authority_rate, all others against limits.l2.rate (rate_limited + retry_after_s). The same tx sent again is replayed (409), checked before the per-DID windows, which it does not count against. " +
+            AUTHORITY_RULE,
           requestBody: jsonBody('L2RelayRequest'),
           responses: {
             '202': { description: 'broadcast', content: { 'application/json': { schema: ref('L2Relayed') } } },
@@ -562,7 +601,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
           tags: ['graduation'],
           summary: 'Create the L1 account a lite account graduates to, and relay its link',
           description:
-            "Validates tx as POST /l2 does (link is the only method; the posting authority of args.name must sign), then checks the policy (not_eligible), the new name (name_invalid; name_taken: an L1 account or another lite account's name), one attempt per DID per hour (rate_limited), the daily cap (daily_cap) and the kill switch (graduation_disabled). The creator account then creates the account with the given keys: create_claimed_account while it holds a claimed-account credit, else account_create at exactly the median fee (creator_balance when it holds less). Then it delegates RC to the new account and the link goes out as POST /l2 would relay it. Nothing is broadcast unless every check passed; a failed creation broadcasts nothing else (broadcast_failed).",
+            "Validates tx as POST /l2 does (link is the only method, carrying the new account's keys; the owner authority of args.name must sign, a posting signature is auth_failed), then checks the policy and the DID's single creation (not_eligible; a DID this gateway already created an account for gets its name in `account`: relay the link through POST /l2), the new name (name_invalid; name_taken: an L1 account or another lite account's name), one attempt per DID per hour (rate_limited), the daily cap (daily_cap) and the kill switch (graduation_disabled). The creator account then creates the account with the link's keys: create_claimed_account while it holds a claimed-account credit, else account_create at exactly the median fee (creator_balance when it holds less). Then it delegates RC to the new account and the link goes out as POST /l2 would relay it. Nothing is broadcast unless every check passed; a failed creation broadcasts nothing else (broadcast_failed).",
           requestBody: jsonBody('GraduateRequest'),
           responses: {
             '202': { description: 'created', content: { 'application/json': { schema: ref('Graduated') } } },
@@ -667,7 +706,7 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
             tombstone_attest_tx: {
               ...ref('L2Transaction'),
               description:
-                'optional: one attest_post for the same l1_author/permlink over the tombstone content, signed by the key that signed retract_tx; used only if L1 refuses delete_comment'
+                'optional: one attest_post for the same l1_author/permlink over the tombstone content, signed by keys satisfying the posting authority (not necessarily the retract_tx key); used only if L1 refuses delete_comment'
             },
             client_id: { type: 'string', maxLength: 128 }
           }
@@ -699,13 +738,35 @@ export function buildOpenApi(publicUrl: string): Record<string, unknown> {
         RelayError: relayError,
         Info: {
           type: 'object',
-          required: ['enabled', 'gate_account', 'chain_id', 'apps', 'pools', 'captcha', 'limits', 'features'],
+          required: [
+            'enabled',
+            'gate_account',
+            'chain_id',
+            'apps',
+            'pools',
+            'gate_accounts',
+            'public_url',
+            'captcha',
+            'limits',
+            'features'
+          ],
           properties: {
             enabled: { type: 'boolean' },
             gate_account: { type: 'string', description: 'account to sign a reply for right now (v0 contract)' },
             chain_id: { type: 'string' },
             apps: { type: 'object', properties: { account: { type: 'string' }, posts: { type: 'string' } } },
             pools: { type: 'array', items: { type: 'string' } },
+            gate_accounts: {
+              type: 'array',
+              items: { type: 'string' },
+              description:
+                'every configured pool account; only this gateway can edit or delete a post whose L1 author is one'
+            },
+            public_url: {
+              type: 'string',
+              description:
+                'LITE_GATEWAY_PUBLIC_URL; when absolute, the gateway_url its gate accounts publish in register_gate'
+            },
             captcha: { type: 'object', properties: { provider: { type: 'string' }, required: { type: 'boolean' } } },
             limits: {
               type: 'object',

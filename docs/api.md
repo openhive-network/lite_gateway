@@ -67,7 +67,17 @@ one new optional field.
 ## Error codes
 
 v0 codes: `invalid_request`, `content_mismatch`, `bad_signature`, `rate_limited`,
-`permlink_taken`, `broadcast_failed`, `relay_unavailable`.
+`permlink_taken`, `broadcast_failed`, `relay_unavailable` (also, with `retry_after_s`, a post by
+an account registered moments ago that `lite_account` has not indexed yet).
+
+`replayed` (409) on every route that relays a lite-signed payload: the transaction was
+relayed before (see "Permlinks and replays" below). A client that sends the same transaction
+again after a network error can read it as "already relayed"; one that re-signs on retry never
+sees it.
+
+`auth_failed` (403) on every route that relays a lite-signed payload (`/reply`, `/post`,
+`/queue/{id}/post`, `/edit`, `/delete`, `/l2`, `/graduate`): the signatures do not satisfy
+the lite account's authority (see "Authority" below).
 
 New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403),
 `wrong_gateway` (409), `not_owner` (403), `not_found` (404; also an unknown name's authority), `name_taken` (409),
@@ -75,10 +85,11 @@ New: `pool_busy` (503 + `retry_after_s`), `quota_exceeded` (429), `banned` (403)
 `queue_resign_required` (409), `queue_expired` (410). `queued` (202) is not an error.
 
 `POST /l2` only: `too_large` (413), `app_not_relayed` (403), `method_not_relayed` (403),
-`mixed_actors` (400), `wrong_signer` (400), `auth_failed` (403); its per-DID `rate_limited`
+`mixed_actors` (400), `wrong_signer` (400); its per-DID `rate_limited`
 (429) carries `retry_after_s`.
 
-`POST /graduate` only: `not_eligible` (403), `name_invalid` (400), `name_taken` (409),
+`POST /graduate` only: `not_eligible` (403; with `account` when the DID already got an account
+here), `name_invalid` (400), `name_taken` (409),
 `graduation_disabled` (503), `daily_cap` (429 + `retry_after_s`), `creator_balance` (503); one
 attempt per DID per hour (`rate_limited`, 429 + `retry_after_s`). It also answers the
 `POST /l2` codes of its `tx`.
@@ -90,7 +101,8 @@ framework defines it (`app`, `version`, `operations[]`, `expiration`, `nonce?`,
 `signatures[]`). `@hiveio/lite-account` builds it: `buildSocialOp(method, args)`,
 `signL2Operations(ops, postingWif, app, expiration, chainId)`, then `relayL2(gateway, tx)`.
 
-Checked in this order, all before anything is broadcast or counted:
+Checked in this order, all before anything is broadcast or counted (a transaction relayed
+before is `replayed` after step 4, before the ban and the windows; it counts against neither):
 
 1. at most 16 KiB of JSON and 10 operations (`too_large`);
 2. `tx.app` is in the allow-list (`app_not_relayed`) and every method is listed for it
@@ -99,23 +111,22 @@ Checked in this order, all before anything is broadcast or counted:
    deployment's namespace (posts app `lite_posts_test` → `lite_social_test`), and
    `update_authority` and `link` under the deployment's account app id (`LITE_GATEWAY_ACCOUNT_APP`);
 3. every operation's actor is the same `did:lite:<name>`: `args.actor`, or for
-   `update_authority` (args `{ name, role, authority }`) and `link` (args `{ name, account }`)
+   `update_authority` (args `{ name, role, authority }`) and `link` (args `{ name, account, keys }`)
    `did:lite:<args.name>`
    (`wrong_signer` for a `did:hive` actor, `mixed_actors`, `invalid_request` for anything else,
    including an `update_authority` without `args.role`); `expiration` within
    `max_expiration_minutes` (`invalid_request`);
 4. the signatures, recovered over the L2 digest of the transaction as received, satisfy, for
-   every operation, one of the authorities allowed to sign it, **current** as the
-   `lite_account` app has indexed them: direct key members with weight ≥ threshold
-   (`auth_failed`). A social operation and a `link` need the **posting** authority. An `update_authority`
+   every operation, one of the authorities allowed to sign it (see "Authority" below;
+   `auth_failed`). A social operation needs the **posting** authority, a `link` the **owner**
+   authority (it names the keys of the L1 account the lite name moves to). An `update_authority`
    needs the edited role's editors (`lite_account.editor_roles_for`): **owner** for `owner`
    and `posting`, the declared editor roles for an app-defined role (`invalid_request` for a
    role lite_account does not know); for `posting` the **posting** authority is accepted too.
    The gateway does not interpret the member set: lite_account applies a posting-signed
    posting edit only when it is the signers removing themselves and records any other as an
-   `auth_failed` receipt. A key member whose `expires` is at or before the time of
-   lite_account's head block does not count. An authority met only through account members,
-   or an account registered moments ago and not indexed yet, is refused;
+   `auth_failed` receipt. An account registered moments ago and not indexed yet has no
+   authority, so it is refused;
 5. a ban (`banned`), the client brake (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT`, shared with the
    other relay routes) and the per-DID limit: `LITE_GATEWAY_AUTHORITY_RATE` (default 10 per
    3600 s, `limits.l2.authority_rate`) for a transaction carrying `update_authority`,
@@ -135,9 +146,9 @@ parsed `json`, and the gateway verifies the signatures over exactly the object i
 
 Answer: **202** `{ ok: true, trx_id, gate, app }`. Each relay is recorded in
 `lite_gateway.l2_relays (did, app, methods, budget, gate, trx_id, relayed_at)`, the audit log
-and the per-DID windows (`budget` = `l2` or `authority`). Replays are not the gateway's
-business: the same signed transaction relayed twice is broadcast twice, and the app's receipt
-(`l2_seen_digests`) refuses the duplicate.
+and the per-DID windows (`budget` = `l2` or `authority`), and its digest in the replay store
+in the same database transaction: the same signed transaction sent again is `replayed`
+(see "Permlinks and replays").
 
 ## Lite account authority (`GET /names/{name}/authority`)
 
@@ -223,12 +234,63 @@ hived allows one root post per author per 5 minutes, so with a small pool root p
 the ticket instead of throwing). `GET /info` → `limits.root_queue: { depth, max_wait_s,
 sign_window_s }`; `depth: 0` means this gateway never queues.
 
+## Permlinks and replays
+
+**A new post takes only a free permlink.** hived applies a `comment_operation` on an existing
+(author, permlink) with the same parent as an edit, whoever's attestation travels with it. So
+`/reply`, `/post` and a dequeued root post answer `permlink_taken` (409) for a permlink of the
+gate that this gateway booked (a live post of the same lite account: use `/edit`; another
+account's; or a deleted one, whoever attests it) and for any comment of the gate on chain the
+gateway never booked. The chain is read from `lite_posts.bridge_posts` first (a row answers
+without a round trip) and otherwise from hived (`database_api.find_comments`): lite_posts
+indexes only the gate comments carrying a bridge marker, so only hived can say a permlink is
+free. A queued root post's permlink is checked again when it is posted.
+
+**A signed transaction is relayed once.** The replay store
+(`lite_gateway.relayed_digests (digest, app, expiration, relayed_at)`) keys every relayed
+lite-signed transaction by its L2 digest (what its signatures cover): the attestation of a new
+post or an edit, a delete's `retract_tx` and `tombstone_attest_tx`, a `POST /l2` transaction
+and a graduation's link. A transaction whose digest is there answers `replayed` (409) before
+anything is counted or broadcast, until its `expiration`, when the row is purged (an expired
+transaction is refused anyway). The digest is recorded in the same database transaction that
+charges the request (a new post's quota, an `/l2` window) and given back when the relay does
+not go out (a failed broadcast, a busy gate, a queued post cancelled or expired), so the same
+transaction can be sent again. `nonce` is no replay protection: it only makes two otherwise
+identical transactions differ. The unsigned `register_tx` is not keyed; its attestation is.
+
+**Order of the checks of a new post:** gate and validation, authority, permlink, replay store,
+CAPTCHA (a first post), ban and registration policy (the identity row is written here, not
+earlier), daily quota with the digest, gate slot, broadcast. An edit or delete checks the
+replay store right after the authority, before the post's ownership: a delete that went out
+ended it, and its replay answers `replayed`.
+
+## Authority
+
+Every lite-signed payload the gateway relays is checked, before anything is broadcast or
+counted, against the lite account's authority the way the chain apps check it: the gateway
+calls l2_framework's `l2.resolve_authority(did, role, signer_keys, block)` with the recovered
+keys, at `lite_account`'s head block. The signing key members' weights must reach the
+role's threshold; a key member whose `expires` is at or before that block's time does not
+count; an account member (another lite account, or an L1 account) counts with its weight
+when its own authority of the **same role** is satisfied, at most 4 levels deep. Any
+shortfall is `auth_failed`.
+
+- `/reply`, `/post` (and a queued post when it is posted): the `attest_post` signer must
+  satisfy the attester's **posting** authority. A first post carrying `register_tx` is
+  checked against the posting authority it registers (the registering key signs both).
+- `/edit`, `/delete`: see "Edits and deletes".
+- `/l2`, `/graduate`: the operation's role rules (see "Relaying L2 transactions").
+
 ## Edits and deletes
 
 - The request names the post by `l1_author` + `permlink`; the service must hold that
-  account's key and must have relayed that post for the same lite account.
-- Until the service resolves authority against the `lite_account` app, the edit or delete
-  must be signed by the **same device key** that signed the post's attestation.
+  account's key and must have relayed that post for the same lite account (`not_owner`).
+- A post belongs to the lite account, not to a key: the edit's `attest_tx`, the delete's
+  `retract_tx` and its `tombstone_attest_tx` must each satisfy the lite account's
+  **posting** authority (see "Authority" below), by any of its keys: a device added or rotated
+  in after the post was made can edit and delete it, and the retraction and the tombstone
+  attestation may be signed by different keys. The authority is checked first: a key outside
+  the requesting account's authority is `auth_failed` whoever owns the post.
 - Edits and deletes consume the account's _reply_ interval only (hived throttles new root
   posts, not edits). `lite_posts` treats an edit as a new version, current once the lite
   account attests it (the edit's `attest_tx`).
@@ -283,25 +345,39 @@ signer produced, and the lite account's `link` (lite_account) records which acco
   "tx": {
     "app": "lite_account",
     "version": 1,
-    "operations": [{ "method": "link", "args": { "name": "alice", "account": "alice" } }],
+    "operations": [
+      {
+        "method": "link",
+        "args": {
+          "name": "alice",
+          "account": "alice",
+          "keys": { "owner": "STM…", "active": "STM…", "posting": "STM…", "memo": "STM…" }
+        }
+      }
+    ],
     "expiration": "…",
     "signatures": ["…"]
-  },
-  "keys": { "owner": "STM…", "active": "STM…", "posting": "STM…", "memo": "STM…" },
-  "memo_key": "STM…"
+  }
 }
 ```
 
-`tx` is the lite account's `link` (`linkOp(name, account)`), signed by its posting key, under
-this gateway's account app id. `keys` are the new account's public keys in the chain's format;
-the memo key is `memo_key`, else `keys.memo`, else the posting key. In this order, and with
-nothing broadcast before the last check passed:
+`tx` is the lite account's `link` (`linkOp(name, account, keys)`), signed by its **owner**
+authority, under this gateway's account app id. `args.keys` are the new account's four public
+keys in the chain's format (`invalid_request` when one is missing, not a key of this chain, or
+another field is there); the account is created with exactly these keys, each a single-key
+authority (memo: the memo key), so the signature covers them. Nothing else in the body
+describes the account: a body with fields beside `tx` and `client_id` (the former `keys` /
+`memo_key`) is `invalid_request`. In this order, and with nothing broadcast before the last
+check passed:
 
 1. `graduation_disabled` unless `LITE_GATEWAY_GRADUATION_ENABLED`, a creator key and the
    treasury (`LITE_GATEWAY_TREASURY_INTERVAL_S` > 0) are all configured.
-2. `tx` passes every `POST /l2` check with `link` as the only method (the posting authority of
-   `args.name` signed it; `auth_failed` otherwise).
-3. `not_eligible` when the account is linked already or the policy says no.
+2. `tx` passes every `POST /l2` check with `link` as the only method (the owner authority of
+   `args.name` signed it; `auth_failed` otherwise, also for a posting-signed link).
+3. `not_eligible` when the account is linked already, when this gateway already created an
+   account for the DID (`account` names it; the link did not apply yet: relay it through
+   `POST /l2`), or when the policy says no. One creation per DID: a creation hived refused
+   does not count, and the DID may try again after its hour.
 4. `name_invalid` for a name hived would refuse; `name_taken` for an existing L1 account, or
    for another lite account's name (kept for that account's own graduation).
 5. One attempt per DID per hour (`rate_limited`) and at most `LITE_GATEWAY_GRADUATION_DAILY_CAP`
@@ -318,15 +394,24 @@ nothing broadcast before the last check passed:
    default pool.
 
 ```json
-{ "ok": true, "account": "alice", "create_trx_id": "…", "link_trx_id": "…", "path": "claimed" }
+{
+  "ok": true,
+  "account": "alice",
+  "create_trx_id": "…",
+  "link_trx_id": "…",
+  "path": "claimed",
+  "keys": { "owner": "STM…", "active": "STM…", "posting": "STM…", "memo": "STM…" }
+}
 ```
 
-`202`. A failed creation answers `broadcast_failed` and broadcasts nothing else. Once the
+`202`. `keys` repeats the keys the account was created with: a client compares them with the
+ones it signed and reads the account back (`database_api.find_accounts`) before reporting
+success. A failed creation answers `broadcast_failed` and broadcasts nothing else. Once the
 account exists the answer is `202` whatever follows: a failed RC delegation is logged, and a
 failed link answers `link_trx_id: null` — the client relays the same `tx` through `POST /l2`
 (which relays `link` for that purpose). Every creation is logged at WARN with the account, path
 and fee, and counted in `/health.graduation.created`. `@hiveio/lite-account`: `linkOp`,
-`readGraduation(gatewayUrl, name)`, `graduate(gatewayUrl, { tx, keys })`.
+`readGraduation(gatewayUrl, name)`, `graduate(gatewayUrl, { tx })`.
 
 ## Health and the posting preflight
 

@@ -5,6 +5,7 @@ export type LiteReplyErrorCode =
   | 'bad_signature'
   | 'rate_limited'
   | 'permlink_taken'
+  | 'replayed'
   | 'broadcast_failed'
   | 'relay_unavailable'
   | 'queue_not_ready'

@@ -78,23 +78,24 @@ export async function insertEntry(tx: Queryable, e: NewQueueEntry): Promise<stri
   return row.queue_id;
 }
 
+/** An entry that ended without a post: its identity and its request, whose charge the caller refunds. */
+export type EndedEntry = { did: string; request: unknown };
+
 /**
  * Expire the pool's entries whose reservation ran out unused (sign_window_elapsed) or that
- * waited longer than `maxWaitS` (wait_exceeded). Returns each expired entry's identity, whose
- * quota the caller refunds.
+ * waited longer than `maxWaitS` (wait_exceeded). Returns the expired entries.
  */
-export async function expireEntries(tx: Queryable, pool: string, maxWaitS: number): Promise<string[]> {
-  const rows = await tx.query<{ did: string }>(
+export async function expireEntries(tx: Queryable, pool: string, maxWaitS: number): Promise<EndedEntry[]> {
+  return tx.query<EndedEntry>(
     `UPDATE lite_gateway.root_queue
         SET state = 'expired', updated_at = now(),
             reason = CASE WHEN state = 'ready' THEN 'sign_window_elapsed' ELSE 'wait_exceeded' END
       WHERE pool = $1
         AND ((state = 'ready' AND ready_until <= now())
           OR (state = 'queued' AND created_at <= now() - make_interval(secs => $2)))
-      RETURNING did`,
+      RETURNING did, request`,
     [pool, maxWaitS]
   );
-  return rows.map((r) => r.did);
 }
 
 /**
@@ -160,15 +161,15 @@ export async function markDone(
   return rows[0]?.previous;
 }
 
-/** Cancel a `queued` or `ready` entry (releasing any reservation); returns its identity, or undefined if it was neither. */
-export async function cancelEntry(db: Queryable, queueId: string): Promise<string | undefined> {
-  const rows = await db.query<{ did: string }>(
+/** Cancel a `queued` or `ready` entry (releasing any reservation); returns it, or undefined if it was neither. */
+export async function cancelEntry(db: Queryable, queueId: string): Promise<EndedEntry | undefined> {
+  const rows = await db.query<EndedEntry>(
     `UPDATE lite_gateway.root_queue SET state = 'cancelled', reason = 'cancelled', updated_at = now()
       WHERE queue_id = $1 AND state IN ('queued', 'ready')
-      RETURNING did`,
+      RETURNING did, request`,
     [queueId]
   );
-  return rows[0]?.did;
+  return rows[0];
 }
 
 /** Delete finished entries (done / expired / cancelled) older than `retentionH` hours. */

@@ -141,9 +141,16 @@ export function bridgedCommentMetadata(apps: LiteAppIds, attester: string, tags:
   return { tags, [apps.posts]: liteBridgeMarker(attester) };
 }
 
-/** `register_gate` (lite_posts app): an L1 account declares itself a gate. Signed by its own L1 posting key. */
-export function registerGateOp(account: string): L2Operation {
-  return { method: 'register_gate', args: { account } };
+/**
+ * `register_gate` (lite_posts app): an L1 account declares itself a gate, optionally naming the
+ * public base URL of the gateway that holds its posting key. Signed by its own L1 posting key.
+ * Without `gatewayUrl` the op has no `gateway_url` key.
+ */
+export function registerGateOp(account: string, gatewayUrl?: string): L2Operation {
+  return {
+    method: 'register_gate',
+    args: gatewayUrl === undefined ? { account } : { account, gateway_url: gatewayUrl }
+  };
 }
 
 export type RetractPostParams = { author: string; l1Author: string; permlink: string };

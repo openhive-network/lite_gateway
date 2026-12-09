@@ -1,19 +1,40 @@
-import { buildLiteReplyRequest, createLiteIdentity, generateKeyPair, MAINNET_CHAIN_ID } from '@hiveio/lite-account';
+import { randomUUID } from 'node:crypto';
+import {
+  buildLiteEditRequest,
+  buildLiteReplyRequest,
+  createLiteIdentity,
+  generateKeyPair,
+  l2Expiration,
+  MAINNET_CHAIN_ID,
+  type CommentContent,
+  type LiteIdentity
+} from '@hiveio/lite-account';
 import { pino } from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { noneCaptcha } from '../src/captcha';
 import type { GatewayConfig } from '../src/config';
 import { createDb, type Db } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
-import { dropGraduation, markCreated, markFailed, markLinked, takeGraduationSlot } from '../src/db/graduations';
+import { bridgeGatesIndexUrl, indexedGate } from '../src/db/haf';
+import {
+  createdAccount,
+  dropGraduation,
+  markCreated,
+  markFailed,
+  markLinked,
+  takeGraduationSlot
+} from '../src/db/graduations';
 import { consumeQuota, refundQuota, touchIdentity } from '../src/db/identities';
 import { completeL2Relay, dropL2Relay, takeL2RelaySlot } from '../src/db/l2-relays';
-import { findPost, markDeleted, markEdited, recordPost } from '../src/db/posts';
+import { bookPost, dropBooking, findPost, markBroadcast, markDeleted, markEdited } from '../src/db/posts';
+import { findRelayed, insertRelayed, releaseRelayed, type RelayedDigest } from '../src/db/relayed-digests';
 import { pruneEntries } from '../src/db/root-queue';
 import { GatewayError } from '../src/errors';
 import { cancelQueued, postQueued, queueStatus, relayRootPost, type RelayQueued } from '../src/relay/queue';
 import { readiness } from '../src/relay/readiness';
-import type { RelayDeps, RelayOk } from '../src/relay/service';
+import { relayedDigest } from '../src/relay/replay';
+import { relayNew, type RelayDeps, type RelayOk } from '../src/relay/service';
+import type { RelayNewRequest } from '../src/schema';
 import { GRADUATION_OFF } from './fakes';
 
 /**
@@ -22,6 +43,43 @@ import { GRADUATION_OFF } from './fakes';
  */
 const url = process.env.LITE_GATEWAY_TEST_DB_URL;
 const log = pino({ level: 'silent' });
+
+/** A replay-store entry of its own (prefix itest-), valid for 10 minutes. */
+const digest = (): RelayedDigest => ({
+  digest: `itest-${randomUUID()}`,
+  app: 'lite_social',
+  expiration: l2Expiration(10)
+});
+
+/**
+ * A bare PostgreSQL has neither HAF nor the lite apps (.aidev/test-stack.compose.yml). Stand
+ * in for what a new post's admission reads of them: `names` indexed by lite_account at head
+ * block 1, an l2.resolve_authority that accepts any signer (the authority rule is covered
+ * by the unit tests and the e2e), and an empty lite_posts.bridge_posts. Nothing is created on
+ * a database that has any of the real schemas. Returns the cleanup.
+ */
+async function standInLiteApps(db: Db, names: string[]): Promise<() => Promise<void>> {
+  const present = await db.query<{ present: boolean }>(
+    `SELECT to_regnamespace('lite_account') IS NOT NULL OR to_regnamespace('l2') IS NOT NULL
+         OR to_regnamespace('hafd') IS NOT NULL OR to_regnamespace('lite_posts') IS NOT NULL AS present`
+  );
+  if (present[0]?.present !== false) return async () => undefined;
+  await db.query(`CREATE SCHEMA lite_account; CREATE SCHEMA l2; CREATE SCHEMA hafd; CREATE SCHEMA lite_posts`);
+  await db.query(
+    `CREATE TABLE lite_posts.bridge_posts (l1_author TEXT, permlink TEXT, PRIMARY KEY (l1_author, permlink))`
+  );
+  await db.query(`CREATE TABLE lite_account.lite_accounts (name TEXT PRIMARY KEY)`);
+  await db.query(`INSERT INTO lite_account.lite_accounts SELECT unnest($1::text[])`, [names]);
+  await db.query(`CREATE TABLE hafd.contexts (name TEXT PRIMARY KEY, current_block_num INT NOT NULL)`);
+  await db.query(`INSERT INTO hafd.contexts VALUES ('lite_account', 1)`);
+  await db.query(
+    `CREATE FUNCTION l2.resolve_authority(TEXT, TEXT, BYTEA[], INT, INT DEFAULT 4) RETURNS BOOLEAN
+       LANGUAGE sql AS 'SELECT cardinality($3) > 0'`
+  );
+  return async () => {
+    await db.query(`DROP SCHEMA lite_account, l2, hafd, lite_posts CASCADE`);
+  };
+}
 
 describe.skipIf(!url)('lite_gateway schema (integration)', () => {
   let db: Db;
@@ -41,6 +99,7 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     log.info('prepared');
   });
   afterAll(async () => {
+    await db.query(`DELETE FROM lite_gateway.relayed_digests WHERE digest LIKE 'itest-%'`);
     await db.query(`DELETE FROM lite_gateway.l2_relays WHERE did LIKE 'did:lite:itest-%'`);
     await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author LIKE 'itest-%'`);
     await db.query(`DELETE FROM lite_gateway.gateways WHERE account LIKE 'itest-%'`);
@@ -78,7 +137,7 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     expect(await consumeQuota(db, did, 'reply', 0)).to.equal(false);
   });
 
-  it('records a post with its parent, follows edits and records how it was deleted', async () => {
+  it('books a post with its parent, records its broadcast, follows edits and records how it was deleted', async () => {
     const post = {
       l1Author: 'itest-gate-a',
       permlink: 're-itest-parent',
@@ -87,13 +146,21 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
       pool: 'itest',
       parentAuthor: 'alice',
       parentPermlink: 'hello',
-      attestSigner: 'STM1',
-      trxId: 't1'
+      attestSigner: 'STM1'
     };
-    await recordPost(db, post);
+    expect(await bookPost(db, post)).to.equal(true);
+    expect(await bookPost(db, { ...post, did: 'did:lite:itest-other' })).to.equal(false);
+    expect(await findPost(db, post.l1Author, post.permlink)).to.include({ did: post.did, trx_id: null });
+    await dropBooking(db, post.l1Author, post.permlink);
+    expect(await findPost(db, post.l1Author, post.permlink)).to.equal(undefined);
+
+    expect(await bookPost(db, post)).to.equal(true);
+    await markBroadcast(db, post.l1Author, post.permlink, 't1');
+    await dropBooking(db, post.l1Author, post.permlink); // a broadcast post is no longer a booking
     expect(await findPost(db, post.l1Author, post.permlink)).to.include({
       parent_author: 'alice',
       parent_permlink: 'hello',
+      trx_id: 't1',
       deleted_at: null,
       delete_mode: null
     });
@@ -110,12 +177,14 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
 
   it('counts L2 relays per DID and budget within the window, atomically, and frees a dropped one', async () => {
     const limit = { max: 3, windowMs: 600_000 };
-    const take = () => takeL2RelaySlot(db, 'did:lite:itest-l2', 'l2', 'lite_social', ['follow'], limit);
+    const take = () => takeL2RelaySlot(db, 'did:lite:itest-l2', 'l2', 'lite_social', ['follow'], limit, digest());
     const concurrent = await Promise.all([take(), take(), take(), take(), take()]);
     const taken = concurrent.flatMap((slot) => (slot.taken ? [slot.id] : []));
     expect(taken).to.have.length(3);
     const refused = concurrent.find((slot) => !slot.taken);
-    if (refused && !refused.taken) expect(refused.retryAfterS).to.be.within(599, 600);
+    expect(refused).to.deep.include({ taken: false, refusal: 'rate_limited' });
+    if (refused && !refused.taken && refused.refusal === 'rate_limited')
+      expect(refused.retryAfterS).to.be.within(599, 600);
     const [first, second] = taken;
     await completeL2Relay(db, first ?? '', 'itest-gate-a', 'itest-trx-l2');
     const rows = await db.query<{ gate: string | null; trx_id: string | null; methods: string[] }>(
@@ -127,7 +196,7 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
     expect((await take()).taken).to.equal(true);
     expect((await take()).taken).to.equal(false);
     expect(
-      (await takeL2RelaySlot(db, 'did:lite:itest-l2-other', 'l2', 'lite_social', ['follow'], limit)).taken
+      (await takeL2RelaySlot(db, 'did:lite:itest-l2-other', 'l2', 'lite_social', ['follow'], limit, digest())).taken
     ).to.equal(true);
     const authority = await takeL2RelaySlot(
       db,
@@ -138,7 +207,8 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
       {
         max: 1,
         windowMs: 600_000
-      }
+      },
+      digest()
     );
     expect(authority.taken).to.equal(true);
     const budgets = await db.query<{ budget: string; n: number }>(
@@ -157,9 +227,49 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
       {
         max: 1,
         windowMs: 600_000
-      }
+      },
+      digest()
     );
     expect(authorityAgain.taken).to.equal(false);
+  });
+
+  it('records a digest once, refuses it again, purges expired rows and forgets a released one', async () => {
+    const first = digest();
+    expect(await insertRelayed(db, [first])).to.deep.equal([]);
+    expect(await findRelayed(db, [first.digest])).to.deep.equal([first.digest]);
+    expect(await insertRelayed(db, [first])).to.deep.equal([first.digest]);
+
+    // a refused batch rolls back with its transaction: none of its digests stay recorded
+    const fresh = digest();
+    await expect(
+      db.withTransaction(async (tx) => {
+        if ((await insertRelayed(tx, [fresh, first])).length > 0) throw new Error('replayed');
+      })
+    ).rejects.toThrow('replayed');
+    expect(await findRelayed(db, [fresh.digest])).to.deep.equal([]);
+
+    await db.query(
+      `INSERT INTO lite_gateway.relayed_digests (digest, app, expiration) VALUES ('itest-expired', 'lite_social', now() - interval '1 second')`
+    );
+    expect(await findRelayed(db, ['itest-expired'])).to.deep.equal([]);
+    await insertRelayed(db, [digest()]);
+    expect(await db.query(`SELECT 1 FROM lite_gateway.relayed_digests WHERE digest = 'itest-expired'`)).to.have.length(
+      0
+    );
+
+    await releaseRelayed(db, [first.digest]);
+    expect(await findRelayed(db, [first.digest])).to.deep.equal([]);
+    expect(await insertRelayed(db, [first])).to.deep.equal([]);
+  });
+
+  it('refuses a replayed L2 relay without counting it against the window', async () => {
+    const limit = { max: 5, windowMs: 600_000 };
+    const tx = digest();
+    const take = () => takeL2RelaySlot(db, 'did:lite:itest-l2-replay', 'l2', 'lite_social', ['follow'], limit, tx);
+    expect((await take()).taken).to.equal(true);
+    expect(await take()).to.deep.equal({ taken: false, refusal: 'replayed' });
+    const rows = await db.query(`SELECT 1 FROM lite_gateway.l2_relays WHERE did = 'did:lite:itest-l2-replay'`);
+    expect(rows).to.have.length(1);
   });
 
   it('disables accounts whose keys are gone from the configuration', async () => {
@@ -171,6 +281,54 @@ describe.skipIf(!url)('lite_gateway schema (integration)', () => {
       { account: 'itest-gate-a', enabled: true },
       { account: 'itest-gate-b', enabled: false }
     ]);
+  });
+});
+
+describe.skipIf(!url)('lite_posts.bridge_gates reads (integration)', () => {
+  let db: Db;
+  let standIn = false;
+
+  /** A stand-in bridge_gates as a lite_posts older than lite_posts#22 has it (no gateway_url); never on a real lite_posts. */
+  beforeAll(async () => {
+    db = createDb(url ?? '');
+    const present = await db.query<{ present: boolean }>(`SELECT to_regnamespace('lite_posts') IS NOT NULL AS present`);
+    standIn = present[0]?.present === false;
+    if (!standIn) return;
+    await db.query(`CREATE SCHEMA lite_posts`);
+    await db.query(
+      `CREATE TABLE lite_posts.bridge_gates (account_name TEXT PRIMARY KEY, registered_block INT NOT NULL)`
+    );
+    await db.query(`INSERT INTO lite_posts.bridge_gates VALUES ('itest-gate-old', 41)`);
+  });
+  afterAll(async () => {
+    if (standIn) await db.query(`DROP SCHEMA lite_posts CASCADE`);
+    await db.end();
+  });
+
+  it('reads the registered block with a null URL while the column is missing, then the indexed URL', async (ctx) => {
+    if (!standIn) ctx.skip();
+    expect(await bridgeGatesIndexUrl(db)).to.equal(false);
+    expect(await indexedGate(db, 'itest-gate-old')).to.deep.equal({ registeredBlock: 41, gatewayUrl: null });
+    expect(await indexedGate(db, 'itest-gate-none')).to.equal(undefined);
+
+    await db.query(`ALTER TABLE lite_posts.bridge_gates ADD COLUMN gateway_url TEXT`);
+    await db.query(`INSERT INTO lite_posts.bridge_gates VALUES ('itest-gate-new', 42, 'https://gw.example/api')`);
+    expect(await bridgeGatesIndexUrl(db)).to.equal(true);
+    expect(await indexedGate(db, 'itest-gate-old')).to.deep.equal({ registeredBlock: 41, gatewayUrl: null });
+    expect(await indexedGate(db, 'itest-gate-new')).to.deep.equal({
+      registeredBlock: 42,
+      gatewayUrl: 'https://gw.example/api'
+    });
+  });
+
+  it('answers undefined for the column when lite_posts.bridge_gates does not exist', async (ctx) => {
+    if (!standIn) ctx.skip();
+    await db.query(`ALTER TABLE lite_posts.bridge_gates RENAME TO bridge_gates_renamed`);
+    try {
+      expect(await bridgeGatesIndexUrl(db)).to.equal(undefined);
+    } finally {
+      await db.query(`ALTER TABLE lite_posts.bridge_gates_renamed RENAME TO bridge_gates`);
+    }
   });
 });
 
@@ -225,6 +383,25 @@ describe.skipIf(!url)('graduation attempts (integration)', () => {
     expect(capped).to.deep.include({ taken: false, refusal: 'daily_cap' });
     if (!capped.taken) expect(capped.retryAfterS).to.be.within(86_399, 86_400);
   });
+
+  it("reads a DID's created account: a creation that went out, not one in flight or refused", async () => {
+    const did = 'did:lite:itest-c1';
+    const attempt = async (account: string): Promise<string> => {
+      const rows = await db.query<{ id: string }>(
+        `INSERT INTO lite_gateway.graduations (did, account, attempted_at)
+         VALUES ($1, $2, now() - interval '2 hours') RETURNING id::text AS id`,
+        [did, account]
+      );
+      return rows[0]?.id ?? '';
+    };
+    const refused = await attempt('itest-c1-refused');
+    await markFailed(db, refused);
+    await attempt('itest-c1-in-flight');
+    expect(await createdAccount(db, did)).to.equal(undefined);
+    await markCreated(db, await attempt('itest-c1'), 'paid', '3.000 HIVE', 'itest-c1-create');
+    expect(await createdAccount(db, did)).to.equal('itest-c1');
+    expect(await createdAccount(db, 'did:lite:itest-c2')).to.equal(undefined);
+  });
 });
 
 describe.skipIf(!url)('root-post queue (integration)', () => {
@@ -270,7 +447,8 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
       bridgedComment: async () => `itest-trx-${(trx += 1)}`,
       deleteComment: async () => 'unused',
       tombstoneComment: async () => 'unused',
-      relayL2: async () => 'unused'
+      relayL2: async () => 'unused',
+      commentExists: async () => false
     }
   });
   const users = {
@@ -313,17 +491,23 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     await db.query(`DELETE FROM lite_gateway.identities WHERE did LIKE 'did:lite:itest-q%'`);
   };
 
+  let dropLiteApps: () => Promise<void>;
+
   beforeAll(async () => {
     db = createDb(url ?? '');
     await cleanup();
     await syncGateways(db, [gate]);
-    // registered here, so admission never consults the lite_account app (absent from this database)
+    dropLiteApps = await standInLiteApps(
+      db,
+      Object.values(users).map((u) => u.name)
+    );
     await db.query(
       `INSERT INTO lite_gateway.identities (did, registered_at) VALUES ('did:lite:itest-q1', now()), ('did:lite:itest-q2', now())`
     );
   });
   afterAll(async () => {
     await cleanup();
+    await dropLiteApps();
     await db.end();
   });
 
@@ -382,6 +566,28 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     expect((await claimGateway(db, GATE, 'root', 300)).claimed).to.equal(false); // the post took the slot
   });
 
+  it('refuses a queued root whose permlink another post took meanwhile, broadcasting nothing', async () => {
+    const waiting = await queued('q1', 'Permlink taken while queued');
+    await freeSlot();
+    const ready = await queueStatus(deps(), waiting.queue_id);
+    expect(ready).to.include({ state: 'ready', gate_account: GATE });
+    const row = await db.query<{ permlink: string }>(
+      `SELECT permlink FROM lite_gateway.root_queue WHERE queue_id = $1`,
+      [waiting.queue_id]
+    );
+    const permlink = row[0]?.permlink ?? '';
+    const taker = { l1Author: GATE, permlink, did: 'did:lite:itest-q2', kind: 'root' as const, pool: POOL };
+    await bookPost(db, { ...taker, parentAuthor: '', parentPermlink: 'test', attestSigner: 'STM1' });
+    await markBroadcast(db, GATE, permlink, 'itest-trx-taker');
+    const broadcastBefore = trx;
+    await expect(postQueued(deps(), waiting.queue_id, {})).rejects.toMatchObject({ code: 'permlink_taken' });
+    expect(trx).to.equal(broadcastBefore);
+    expect(await findPost(db, GATE, permlink)).to.include({ did: 'did:lite:itest-q2', trx_id: 'itest-trx-taker' });
+    expect(await queueStatus(deps(), waiting.queue_id)).to.include({ state: 'ready' });
+    await cancelQueued(deps(), waiting.queue_id);
+    expect((await claimGateway(db, GATE, 'root', 300)).claimed).to.equal(true); // the refusal held no slot
+  });
+
   it('cancels from queued and from ready, refunding the quota and releasing the reservation', async () => {
     const waiting = await queued('q1', 'Cancelled while queued');
     expect(await rootPostsOf('q1')).to.equal(2);
@@ -416,6 +622,227 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
     expect(await pruneEntries(db, 24)).to.be.greaterThan(0);
     const left = await db.query<{ state: string }>(`SELECT state FROM lite_gateway.root_queue WHERE pool = $1`, [POOL]);
     expect(left.map((r) => r.state)).to.not.include.members(['done', 'expired', 'cancelled']);
+  });
+});
+
+describe.skipIf(!url)('new-post admission (integration)', () => {
+  let db: Db;
+  const GATE = 'itest-gate-n';
+  const POOL = 'itestn';
+  const gate = { account: GATE, postingWif: generateKeyPair().wif, pool: POOL };
+  const cfg: GatewayConfig = {
+    host: '::',
+    port: 0,
+    publicUrl: '/',
+    dbUrl: url ?? '',
+    hiveApi: 'https://api.hive.blog',
+    chainId: MAINNET_CHAIN_ID,
+    apps: { account: 'lite_account', posts: 'lite_posts' },
+    gates: [gate],
+    maxExpirationMinutes: 60,
+    maxBodyBytes: 65536,
+    rootIntervalS: 300,
+    replyIntervalS: 0,
+    claimWaitMs: 0,
+    quota: { rootPerDay: 10, repliesPerDay: 60 },
+    captcha: { provider: 'none' },
+    enableEdits: true,
+    rateLimit: { ip: { max: 20, windowMs: 600_000 }, client: { max: 5, windowMs: 600_000 } },
+    rootQueue: { depth: 0, maxWaitS: 3600, signWindowS: 120, tickMs: 5000, retentionH: 24 },
+    l2: {
+      apps: { lite_social: ['follow'] },
+      rate: { max: 30, windowMs: 600_000 },
+      authorityRate: { max: 10, windowMs: 3_600_000 }
+    },
+    ...GRADUATION_OFF,
+    logLevel: 'silent'
+  };
+  /** Comments hived holds (`<author>/<permlink>`), and what was broadcast. */
+  const onChain = new Set<string>();
+  const broadcast: string[] = [];
+  const deps = (captcha = noneCaptcha()): RelayDeps => ({
+    cfg,
+    db,
+    captcha,
+    log,
+    gates: new Map([[GATE, gate]]),
+    broadcaster: {
+      bridgedComment: async (_gate, c) => {
+        broadcast.push(c.permlink);
+        return `itest-trx-n-${broadcast.length}`;
+      },
+      deleteComment: async () => 'unused',
+      tombstoneComment: async () => 'unused',
+      relayL2: async () => 'unused',
+      commentExists: async (author, permlink) => onChain.has(`${author}/${permlink}`)
+    }
+  });
+  const users = {
+    n1: { ...createLiteIdentity('itest-n1'), registered: true },
+    n2: { ...createLiteIdentity('itest-n2'), registered: true }
+  };
+  const reply: CommentContent = { parent_author: 'alice', parent_permlink: 'hello', title: '', body: 'hi', tags: [] };
+  /** A reply's request attesting `permlink` of the gate for `identity`, as anyone can sign one for its own name. */
+  const at = (permlink: string, identity: LiteIdentity, comment = reply) => ({
+    attester: identity.name,
+    comment,
+    attest_tx: buildLiteEditRequest({ identity, l1Author: GATE, permlink, content: comment, chainId: MAINNET_CHAIN_ID })
+      .request.attest_tx
+  });
+  const refusal = (p: Promise<unknown>) =>
+    p.then(
+      () => undefined,
+      (e: unknown) => e
+    );
+  const repliesOf = async (did: string) =>
+    (
+      await db.query<{ replies: number }>(
+        `SELECT replies FROM lite_gateway.quota_ledger WHERE did = $1 AND day = (now() AT TIME ZONE 'utc')::date`,
+        [did]
+      )
+    )[0]?.replies;
+  const cleanup = async () => {
+    await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author = $1`, [GATE]);
+    await db.query(`DELETE FROM lite_gateway.gateways WHERE account = $1`, [GATE]);
+    await db.query(`DELETE FROM lite_gateway.quota_ledger WHERE did LIKE 'did:lite:itest-n%'`);
+    await db.query(`DELETE FROM lite_gateway.identities WHERE did LIKE 'did:lite:itest-n%'`);
+  };
+
+  let dropLiteApps: () => Promise<void>;
+  let standIn = false;
+
+  beforeAll(async () => {
+    db = createDb(url ?? '');
+    await cleanup();
+    await syncGateways(db, [gate]);
+    dropLiteApps = await standInLiteApps(
+      db,
+      Object.values(users).map((u) => u.name)
+    );
+    standIn = (await db.query(`SELECT 1 FROM lite_account.lite_accounts WHERE name = 'itest-n1'`)).length > 0;
+  });
+  afterAll(async () => {
+    await cleanup();
+    await dropLiteApps();
+    await db.end();
+  });
+
+  let first: RelayOk;
+  let firstRequest: RelayNewRequest;
+
+  it("refuses another account's permlink, charging and writing nothing for it", async (ctx) => {
+    if (!standIn) ctx.skip();
+    const built = buildLiteReplyRequest({
+      identity: users.n1,
+      gateAccount: GATE,
+      chainId: MAINNET_CHAIN_ID,
+      comment: reply
+    });
+    firstRequest = built.request;
+    first = await relayNew(deps(), firstRequest, 'reply', '127.0.0.1');
+    expect(first).to.include({ ok: true, permlink: built.permlink });
+    const stored = await db.query<{ expiration: Date }>(
+      `SELECT expiration FROM lite_gateway.relayed_digests WHERE app = 'lite_posts' AND expiration > now()`
+    );
+    expect(stored.length).to.be.greaterThan(0);
+
+    const taken = await refusal(
+      relayNew(deps(), at(first.permlink, users.n2, { ...reply, body: 'mine now' }), 'reply', '127.0.0.1')
+    );
+    expect(taken).to.be.instanceOf(GatewayError);
+    expect(taken).to.include({ code: 'permlink_taken' });
+    expect(await repliesOf('did:lite:itest-n2')).to.equal(undefined);
+    expect(await db.query(`SELECT 1 FROM lite_gateway.identities WHERE did = 'did:lite:itest-n2'`)).to.have.length(0);
+    expect(await findPost(db, GATE, first.permlink)).to.include({ did: 'did:lite:itest-n1', trx_id: first.trx_id });
+    expect(broadcast).to.deep.equal([first.permlink]);
+  });
+
+  it("refuses the same request again and the owner's new attestation of a live or deleted permlink", async (ctx) => {
+    if (!standIn) ctx.skip();
+    for (const req of [firstRequest, at(first.permlink, users.n1, { ...reply, body: 'again' })])
+      expect(await refusal(relayNew(deps(), req, 'reply', '127.0.0.1'))).to.include({ code: 'permlink_taken' });
+    await markDeleted(db, GATE, first.permlink, 'l1_delete');
+    for (const who of [users.n1, users.n2])
+      expect(await refusal(relayNew(deps(), at(first.permlink, who), 'reply', '127.0.0.1'))).to.include({
+        code: 'permlink_taken'
+      });
+    expect(await repliesOf('did:lite:itest-n1')).to.equal(1);
+    expect(broadcast).to.have.length(1);
+  });
+
+  it('refuses a gate comment the gateway never booked: indexed by lite_posts, or only on hived', async (ctx) => {
+    if (!standIn) ctx.skip();
+    onChain.add(`${GATE}/itest-on-hived`);
+    await db.query(`INSERT INTO lite_posts.bridge_posts VALUES ($1, 'itest-indexed')`, [GATE]);
+    for (const permlink of ['itest-on-hived', 'itest-indexed'])
+      expect(await refusal(relayNew(deps(), at(permlink, users.n1), 'reply', '127.0.0.1'))).to.include({
+        code: 'permlink_taken'
+      });
+    expect(broadcast).to.have.length(1);
+  });
+
+  it('broadcasts one of two concurrent new posts for one free permlink; the other is refunded', async (ctx) => {
+    if (!standIn) ctx.skip();
+    const permlink = 'itest-race';
+    const raced: string[] = [];
+    // Both requests pass admission (the hived lookup) before either takes the slot.
+    let arrived = 0;
+    let bothAdmitted: () => void = () => undefined;
+    const admittedTogether = new Promise<void>((resolve) => (bothAdmitted = resolve));
+    const racing: RelayDeps = {
+      ...deps(),
+      broadcaster: {
+        ...deps().broadcaster,
+        bridgedComment: async (_gate, c) => {
+          raced.push(c.attester);
+          return `itest-trx-race-${c.attester}`;
+        },
+        commentExists: async () => {
+          if ((arrived += 1) === 2) bothAdmitted();
+          await admittedTogether;
+          return false;
+        }
+      }
+    };
+    const requests = [
+      at(permlink, users.n1, { ...reply, body: 'n1' }),
+      at(permlink, users.n2, { ...reply, body: 'n2' })
+    ];
+    const repliesBefore = [await repliesOf('did:lite:itest-n1'), await repliesOf('did:lite:itest-n2')];
+    const outcomes = await Promise.all(requests.map((req) => refusal(relayNew(racing, req, 'reply', '127.0.0.1'))));
+
+    expect(raced).to.have.length(1);
+    const winner = raced[0] === users.n1.name ? 0 : 1;
+    const loser = 1 - winner;
+    expect(outcomes[winner]).to.equal(undefined);
+    expect(outcomes[loser]).to.be.instanceOf(GatewayError);
+    expect(outcomes[loser]).to.include({ code: 'permlink_taken' });
+    expect(await findPost(db, GATE, permlink)).to.include({
+      did: `did:lite:${raced[0]}`,
+      trx_id: `itest-trx-race-${raced[0]}`
+    });
+    const dids = ['did:lite:itest-n1', 'did:lite:itest-n2'];
+    expect(await repliesOf(dids[winner] ?? '')).to.equal((repliesBefore[winner] ?? 0) + 1);
+    expect(await repliesOf(dids[loser] ?? '')).to.equal(repliesBefore[loser] ?? 0);
+    const digests = requests.map((req) => relayedDigest(req.attest_tx, MAINNET_CHAIN_ID).digest);
+    expect(await findRelayed(db, digests)).to.deep.equal([digests[winner]]);
+  });
+
+  it('writes no identity row for a first post refused its CAPTCHA', async (ctx) => {
+    if (!standIn) ctx.skip();
+    const captcha = { provider: 'turnstile', required: true, verify: async () => false };
+    const newcomer = createLiteIdentity('itest-n3');
+    const req = buildLiteReplyRequest({
+      identity: newcomer,
+      gateAccount: GATE,
+      chainId: MAINNET_CHAIN_ID,
+      comment: reply
+    });
+    expect(await refusal(relayNew(deps(captcha), req.request, 'reply', '127.0.0.1'))).to.include({
+      code: 'captcha_required'
+    });
+    expect(await db.query(`SELECT 1 FROM lite_gateway.identities WHERE did = 'did:lite:itest-n3'`)).to.have.length(0);
+    expect(await repliesOf('did:lite:itest-n3')).to.equal(undefined);
   });
 });
 

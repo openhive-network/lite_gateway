@@ -24,7 +24,12 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
 
 - **Relays** replies (`POST /reply`) and root posts (`POST /post`): validates the L2
   transactions (attestation signed by the lite posting key over the exact content, unsigned
-  `register_account` on the first post), applies per-identity daily quotas and the gate
+  `register_account` on the first post), checks every lite signature against the lite
+  account's authority as the chain apps will (`l2.resolve_authority`: weights, expiry,
+  account members; `auth_failed` otherwise, nothing broadcast), takes only a free permlink
+  (`permlink_taken` for any comment of the gate, booked here or on chain: hived would apply it
+  as an edit), relays each signed transaction once (`replayed` for a repeat, on every relay
+  route; `docs/api.md`, "Permlinks and replays"), applies per-identity daily quotas and the gate
   account's hived posting intervals, broadcasts one L1 transaction signed with the gate's
   posting key, records the post.
 - **Pools** several gate accounts and tells clients which one to sign for (`GET /gates/next`).
@@ -34,18 +39,20 @@ and `2026-10-15-lite-accounts-implementation-plan.md` (this service is its Phase
   queue" below).
 - **Edits and deletes** (`POST /edit`, `POST /delete`) go to the account that posted the
   original: L1 identifies a comment by (author, permlink), so a post is bound to its gate
-  account for life. An edit is a new version the lite account attests. When hived refuses
-  `delete_comment` (replies, net-positive votes, after payout) the delete falls back to a
-  blank-edit **tombstone** (`[deleted]`, attested by the lite account when the client sends
-  `tombstone_attest_tx`); the response's `mode` says which happened. On by default;
-  `LITE_GATEWAY_ENABLE_EDITS=false` turns both off.
+  account for life, and to its lite account rather than to a key: any keys satisfying the
+  account's posting authority may edit or delete it. An edit is a new version the lite
+  account attests. When hived refuses `delete_comment` (replies, net-positive votes, after
+  payout) the delete falls back to a blank-edit **tombstone** (`[deleted]`, attested by the
+  lite account when the client sends `tombstone_attest_tx`); the response's `mode` says which
+  happened. On by default; `LITE_GATEWAY_ENABLE_EDITS=false` turns both off.
 - **Registration policy**: optional CAPTCHA, and a lite name must be free in both the lite
   registry and L1 accounts (`GET /names/{name}/availability`), so it can be carried over at
   graduation.
 - **Graduates** lite accounts to L1 accounts (`GET /names/{name}/graduation`,
   `POST /graduate`) and keeps the account that creates them funded from the pool accounts'
   rewards (see "Graduation" below). Off by default.
-- **Self-registers** each pool account as a gate (`register_gate`) on start.
+- **Self-registers** each pool account as a gate (`register_gate`) on start, publishing this
+  gateway's public URL with it (see "Public URL" below).
 - Serves its **OpenAPI** document at `/` for the haf_api_node Swagger UI, plus `/health` and
   the uniform `/sync-status`.
 
@@ -67,6 +74,26 @@ pnpm --filter @hiveio/lite-gateway start
 
 `pnpm --filter @hiveio/lite-gateway dev` runs from source with reload. The full variable
 list is in `.env.example` and `service/src/config.ts`.
+
+### Public URL
+
+`LITE_GATEWAY_PUBLIC_URL` is this gateway's public base URL, e.g.
+`https://api.hive.blog/lite-gateway-api`. In a deployment it must be an absolute `http://` or
+`https://` URL; the default `/lite-gateway-api` only suits a local run. It is the OpenAPI
+server URL, `public_url` in `GET /info`, and the `gateway_url` every pool account publishes in
+its `register_gate`: lite accounts are global, but only the gateway holding a post's L1 author
+key can edit or delete it, so a frontend reads the author's gateway from its lite_posts
+profile (`lite.get_profile(<gate>).lite.gateway_url`). `GET /info` also lists every pool
+account in `gate_accounts`.
+
+At startup the gateway compares, per pool account, the URL lite_posts indexed with the
+configured one. An unregistered account broadcasts `register_gate` with the URL; a registered
+one whose indexed URL differs (none yet, or the setting changed) broadcasts it once more
+(logged as `url_updated`; lite_posts updates the URL only, `registered_block` stays). The
+decision is taken once per start: a broadcast not indexed yet is repeated at the next restart
+only. A relative URL is never published: registration goes out without it, nothing is
+re-broadcast, and the gateway warns once. A lite_posts without the `gateway_url` column (older
+than lite_posts#22) is treated the same way, with a warning naming the upgrade.
 
 ### Dependency versions
 
@@ -129,8 +156,13 @@ $C queue-cancel --gateway $GW --id QUEUE_ID
 A lite account whose author payouts through this deployment's pool accounts reach a threshold
 (`LITE_GATEWAY_GRADUATION_POLICY=rewards`; or a fixed list, `allowlist`) can graduate: the
 creator account creates an L1 account with the keys the user's signer produced, delegates RC to
-it, and the gateway relays the lite account's `link` (docs/api.md, "Graduation"). Operator
-setup, once:
+it, and the gateway relays the lite account's `link` (docs/api.md, "Graduation"). The keys
+travel inside that `link`, which the lite account's **owner** authority signs: the gateway
+creates the account with exactly those keys and repeats them in its answer, and a client reads
+the account back (`database_api.find_accounts`) before reporting success. A posting-signed link
+is `auth_failed`. Each DID gets one account: once a creation went out, a second `POST /graduate`
+is `not_eligible` naming the created account, whose link the client relays through `POST /l2`.
+Operator setup, once:
 
 1. Pick a creator account (any account; it need not be a pool member) and set
    `LITE_GATEWAY_CREATOR_ACCOUNT` / `LITE_GATEWAY_CREATOR_ACTIVE_WIF`. Fund it with HIVE (each
@@ -192,7 +224,7 @@ the identity, a second reply, a root post, the root post queue (a re-signed, a c
 expired entry), edits, deletes, name availability and `/sync-status`.
 
 ```bash
-HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:v-l2-c7f79db4 \
+HAF_TESTNET_IMAGE=registry.gitlab.syncad.com/hive/haf/testnet:pin-v-l2-c7f79db4@sha256:b4640649f8464cb5d3daa18dce1dd8630ce7f816bc3c90b817b105bf02051459 \
 HAF_SRC_DIR=~/src/hive/haf L2_FRAMEWORK_DIR=~/src/hive/l2_framework \
 LITE_ACCOUNT_DIR=~/src/hive/lite_account LITE_POSTS_DIR=~/src/hive/lite_posts \
 REPUTATION_TRACKER_DIR=~/src/hive/reputation_tracker \

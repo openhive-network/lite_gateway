@@ -13,34 +13,25 @@ export async function liteNameExists(db: Queryable, name: string): Promise<boole
   return rows.length > 0;
 }
 
-/** A lite account's current authority of one role: its threshold and its direct key members. */
-export type LiteAuthority = { threshold: number; keys: { publicKey: Uint8Array; weight: number }[] };
-
 /**
- * The lite account's current (`valid_to IS NULL`) authority for `role` as the lite_account app
- * has indexed it, or undefined when the account or role is unknown. Key members whose
- * `expires` is at or before the time of lite_account's head block are left out (they no
- * longer count on chain). Account members (delegation to another DID) are not read.
+ * Whether `signerKeys` (33-byte compressed public keys) satisfy `did`'s `role` authority as
+ * the chain apps decide it: l2_framework's l2.resolve_authority as of lite_account's head
+ * block -- weighted thresholds, key members whose `expires` has passed left out, account
+ * members resolved at the same role through their own account type's resolver (depth 4).
+ * False for an unknown account or role, and when lite_account has no context.
  */
-export async function liteAuthority(db: Queryable, name: string, role: string): Promise<LiteAuthority | undefined> {
-  const thresholds = await db.query<{ weight_threshold: number }>(
-    `SELECT weight_threshold FROM lite_account.lite_authority_threshold
-      WHERE name = $1 AND role = $2 AND valid_to IS NULL`,
-    [name, role]
+export async function authoritySatisfied(
+  db: Queryable,
+  did: string,
+  role: string,
+  signerKeys: Uint8Array[]
+): Promise<boolean> {
+  const rows = await db.query<{ satisfied: boolean | null }>(
+    `SELECT l2.resolve_authority($1, $2, $3::bytea[], c.current_block_num) AS satisfied
+       FROM hafd.contexts c WHERE c.name = $4`,
+    [did, role, signerKeys.map((k) => Buffer.from(k)), LITE_ACCOUNT_CONTEXT]
   );
-  const threshold = thresholds[0]?.weight_threshold;
-  if (threshold === undefined) return undefined;
-  const keys = await db.query<{ public_key: Uint8Array; weight: number }>(
-    `WITH head AS (
-       SELECT b.created_at AS t
-         FROM hafd.contexts c JOIN hive.blocks_view b ON b.num = c.current_block_num
-        WHERE c.name = $3)
-     SELECT public_key, weight FROM lite_account.lite_authority_key
-      WHERE name = $1 AND role = $2 AND member_type = 'secp256k1' AND valid_to IS NULL
-        AND (expires IS NULL OR expires > (SELECT t FROM head))`,
-    [name, role, LITE_ACCOUNT_CONTEXT]
-  );
-  return { threshold, keys: keys.map((k) => ({ publicKey: k.public_key, weight: k.weight })) };
+  return rows[0]?.satisfied === true;
 }
 
 /**
@@ -90,12 +81,50 @@ export async function l1AccountExists(db: Queryable, name: string): Promise<bool
   return rows.length > 0;
 }
 
-export async function gateRegisteredBlock(db: Queryable, account: string): Promise<number | undefined> {
-  const rows = await db.query<{ registered_block: number }>(
-    `SELECT registered_block FROM lite_posts.bridge_gates WHERE account_name = $1`,
+/** A gate as lite_posts indexed its `register_gate`; `gatewayUrl` is null when none was carried. */
+export type IndexedGate = { registeredBlock: number; gatewayUrl: string | null };
+
+/**
+ * The account's row in lite_posts.bridge_gates, or undefined when it never registered.
+ * Reads `gateway_url` through the row's JSON form, so a lite_posts whose table has no such
+ * column yet answers with a null URL instead of failing.
+ */
+export async function indexedGate(db: Queryable, account: string): Promise<IndexedGate | undefined> {
+  const rows = await db.query<{ registered_block: number; gateway_url: string | null }>(
+    `SELECT g.registered_block, to_jsonb(g) ->> 'gateway_url' AS gateway_url
+       FROM lite_posts.bridge_gates g WHERE g.account_name = $1`,
     [account]
   );
-  return rows[0]?.registered_block;
+  const row = rows[0];
+  return row ? { registeredBlock: row.registered_block, gatewayUrl: row.gateway_url } : undefined;
+}
+
+/**
+ * Whether lite_posts indexed (`l1_author`, `permlink`) as a bridged comment (lite_posts.bridge_posts,
+ * deleted or not). It indexes only the gate comments that carried a bridge marker after the
+ * gate registered, so a missing row does not mean the gate has no such comment.
+ */
+export async function bridgedPostIndexed(db: Queryable, l1Author: string, permlink: string): Promise<boolean> {
+  const rows = await db.query(`SELECT 1 FROM lite_posts.bridge_posts WHERE l1_author = $1 AND permlink = $2`, [
+    l1Author,
+    permlink
+  ]);
+  return rows.length > 0;
+}
+
+/**
+ * Whether lite_posts.bridge_gates has a `gateway_url` column (lite_posts indexes the URL of
+ * `register_gate`); undefined when the table itself is missing.
+ */
+export async function bridgeGatesIndexUrl(db: Queryable): Promise<boolean | undefined> {
+  const rows = await db.query<{ has_table: boolean; has_column: boolean }>(
+    `SELECT to_regclass('lite_posts.bridge_gates') IS NOT NULL AS has_table,
+            EXISTS (SELECT 1 FROM pg_attribute
+                     WHERE attrelid = to_regclass('lite_posts.bridge_gates')
+                       AND attname = 'gateway_url' AND NOT attisdropped) AS has_column`
+  );
+  const row = rows[0];
+  return row?.has_table ? row.has_column : undefined;
 }
 
 export type ContextHead = { blockNum: number; blockTime: string | null };

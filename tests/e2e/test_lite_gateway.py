@@ -9,7 +9,11 @@ browser makes).
 
 Scenarios:
   startup       : the gateway broadcasts register_gate for its pool account at startup
-                  (signed by the account's own posting key) -> lite_posts.bridge_gates.
+                  (signed by the account's own posting key), carrying LITE_GATEWAY_PUBLIC_URL as
+                  gateway_url -> lite_posts.bridge_gates; /info lists gate_accounts and public_url.
+  gateway url   : restarts: the same URL broadcasts nothing; a relative URL broadcasts nothing and
+                  warns once; a new URL broadcasts ONE register_gate (url_updated) -> the row's
+                  gateway_url changes, its registered_block does not.
   first reply   : a brand-new identity replies -> ONE L1 tx carrying the comment,
                   register_account and attest_post -> lite_account knows the name,
                   lite_posts indexes the comment and attests it under did:lite:<name>.
@@ -22,17 +26,23 @@ Scenarios:
                   refunded); a fourth turns ready, is left unsigned and expires
                   (sign_window_elapsed).
   edit          : /edit re-posts a reply with new content + attestation -> lite_posts moves
-                  current_hash and the attestation stays current.
+                  current_hash and the attestation stays current; the same edit request again
+                  -> 409 replayed.
+  overwrite     : bert (another lite account) signs an attestation of alice's permlink for his
+                  own name: /edit -> not_owner, the same attestation as a new /reply ->
+                  permlink_taken, nothing broadcast, alice's comment unchanged and still hers.
   delete        : /delete of a root post without replies or votes -> L1 delete_comment
-                  (mode l1_delete) -> deleted_block and retracted_block.
+                  (mode l1_delete) -> deleted_block and retracted_block; the same delete
+                  request again -> 409 replayed.
   tombstone     : /delete of a reply that has a reply -> hived refuses delete_comment, the
                   gateway blank-edits it to the attested tombstone (mode tombstone) ->
-                  retracted_block, current_hash = tombstone digest, attestation current.
+                  retracted_block, current_hash = tombstone digest, attestation current; the
+                  deleted reply's original request again -> permlink_taken.
   availability  : /names/<n>/availability reports lite-taken and L1-taken names.
   l2 relay      : alice relays a lite_social `follow` through /l2 -> ONE custom_json with id =
                   the deployed social namespace, required_posting_auths = [gate1] and json = the
-                  signed tx as sent; the same tx again is relayed again (replay is the app's
-                  business); another key -> auth_failed, a did:hive actor -> wrong_signer, an
+                  signed tx as sent; the same tx again -> 409 replayed, not broadcast nor
+                  counted against the window; another key -> auth_failed, a did:hive actor -> wrong_signer, an
                   unlisted method -> method_not_relayed (none of them broadcast); the per-DID
                   limit (lowered to L2_RATE_MAX here) -> rate_limited.
   authority     : erin (a fresh lite account) reads /names/erin/authority, enrols a passkey root
@@ -43,15 +53,26 @@ Scenarios:
                   refuses its signature; the long one signs itself out (applied, gone from the
                   read); the authority window (AUTHORITY_RATE_MAX) -> rate_limited while erin's
                   social ops are still relayed; an unknown name -> 404.
+  post authority: posts, edits and deletes are checked against the lite account's authority
+                  (l2.resolve_authority), not the key that attested the post. grace's second reply
+                  before lite_account indexed her -> relay_unavailable; a reply and a root post
+                  signed by a key outside her authority -> auth_failed, no comment on chain, no
+                  quota taken; editing alice's post -> not_owner with grace's key, auth_failed with
+                  a key in nobody's authority; a phone key added after her posts edits one and
+                  retracts the other, its tombstone attested by the original key (two keys); henry
+                  lists did:lite:grace as a posting account member, and grace's key relays henry's
+                  /l2 follow, a new reply (attested as did:lite:henry on chain) and an edit.
   sync-status   : the uniform haf_api_node probe follows the lite_posts context.
   graduation    : without a creator key /graduate is graduation_disabled and the treasury off. A
                   creator account (claimed credit bought in setup), gate1 with the creator as its
                   active account-authority, votes on alice's, erin's and carol's bridged posts, then
                   both nodes restart 70 min ahead so they pay out (lite_posts.reward_totals). With
                   the threshold at the smallest total: frank (no rewards) is not eligible; invalid,
-                  L1-taken and lite-taken names are refused; alice graduates from the claimed credit
-                  (create_claimed_account, RC delegation, link applied: linked_account), a second
-                  attempt within the hour is rate_limited, erin hits the daily cap (1) and then, cap
+                  L1-taken and lite-taken names are refused; a posting-signed link is auth_failed on
+                  /graduate and on /l2; alice graduates from the claimed credit with the keys of her
+                  owner-signed link (create_claimed_account, RC delegation, link applied:
+                  linked_account), a second graduation names her account (not_eligible), erin hits the
+                  daily cap (1) and then, cap
                   raised, graduates paid (account_create: the creator lost exactly the fee); a
                   creator below one fee is creator_balance; the kill switch off and the treasury
                   off are graduation_disabled. None of the refusals broadcasts anything.
@@ -115,6 +136,9 @@ AUTHORITY_RATE_MAX = 5
 CREATOR = "creator"
 RC_DELEGATION = 1_000_000_000
 LATE_EXPIRATION_MIN = "100"
+# the gateway's public URL on its first start, and the one it moves to
+PUBLIC_URL = "https://gw-a.example/lite-gateway-api"
+MOVED_URL = "https://gw-b.example/lite-gateway-api"
 
 
 # --------------------------------------------------------------------------- #
@@ -198,6 +222,16 @@ def with_user(url: str, user: str) -> str:
 def http_get(url: str) -> tuple[int, dict]:
     try:
         with urllib.request.urlopen(url, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def http_post(url: str, body: JsonDict) -> tuple[int, JsonDict]:
+    """POST `body` as JSON, as a client re-sending a saved request does."""
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"content-type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
             return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read() or b"{}")
@@ -355,6 +389,30 @@ def relayed_custom_jsons(session, app_id: str) -> list[dict]:
         {"t": CUSTOM_JSON_OP, "id": app_id}).mappings().all()]
 
 
+def register_gates(session: Any) -> list[JsonDict]:
+    """The args of every register_gate op on chain, oldest first."""
+    return [op["args"] for r in relayed_custom_jsons(session, LP) for op in json.loads(r["json"])["operations"]
+            if op["method"] == "register_gate"]
+
+
+def indexed_gateway_url(session: Any, account: str) -> str | None:
+    """lite_posts' gateway_url for the gate: bridge_gates, and, where hivemind's endpoints are
+    installed (not in this harness), lite.get_profile's `lite.gateway_url`, which reads the same row."""
+    url: str | None = scalar(session, "SELECT gateway_url FROM lite_posts.bridge_gates WHERE account_name=:a",
+                             a=account)
+    if scalar(session, "SELECT to_regnamespace('hivemind_endpoints') IS NOT NULL"):
+        profile = scalar(session, "SELECT lite_posts.get_profile(jsonb_build_object('account', CAST(:a AS text)))"
+                         " #>> '{lite,gateway_url}'", a=account)
+        assert profile == url, (profile, url)
+    return url
+
+
+def outcomes(gw: Gateway) -> list[str]:
+    """The register_gate outcomes the gateway logged at startup."""
+    lines = [json.loads(line) for line in gw.log_path.read_text().splitlines() if line.startswith("{")]
+    return [line["outcome"] for line in lines if line.get("msg") == "gate registration checked"]
+
+
 def receipt_status(session, schema: str, trx_id: str):
     """The app's receipt status for the custom_json of L1 transaction `trx_id`."""
     return scalar(session,
@@ -371,6 +429,14 @@ def key_of(path: Path) -> str:
 def members(authority: dict, role: str) -> dict[str, dict]:
     """The role's key members by public key."""
     return {m["value"]: m for m in authority["roles"][role]["members"] if "value" in m}
+
+
+def posting_key_file(identity: Path, tmp_path: Path) -> Path:
+    """The identity's own posting key as a { publicKey, wif } key file (for --sign-with)."""
+    keys = json.loads(identity.read_text())
+    path = tmp_path / f"{identity.stem}-posting-key.json"
+    path.write_text(json.dumps({"publicKey": keys["postingPublicKey"], "wif": keys["postingWif"]}))
+    return path
 
 
 def attested_did(session, l1_author: str, permlink: str):
@@ -434,10 +500,12 @@ def test_lite_gateway_e2e(haf_node, tmp_path: Path):
         "LITE_GATEWAY_L2_RATE": f"{L2_RATE_MAX}/600",
         "LITE_GATEWAY_AUTHORITY_RATE": f"{AUTHORITY_RATE_MAX}/3600",
         "LITE_GATEWAY_LOG_LEVEL": "debug",
+        "LITE_GATEWAY_PUBLIC_URL": PUBLIC_URL,
     }
     gateways = [Gateway(tmp_path, env, tmp_path / "gateway.log")]
     try:
         _run(gateways[0], init_node, haf_node, session, tmp_path, chain_id)
+        _gateway_url(gateways, env, init_node, haf_node, session, tmp_path)
         _graduation(gateways, env, init_node, haf_node, session, tmp_path)
     except Exception:
         for gw in gateways:
@@ -457,6 +525,11 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     # ---- startup: register_gate was broadcast by the gateway ----
     head = settle(init_node, haf_node)
     assert scalar(session, "SELECT 1 FROM lite_posts.bridge_gates WHERE account_name=:a", a=GATE) == 1
+    assert register_gates(session) == [{"account": GATE, "gateway_url": PUBLIC_URL}]
+    assert indexed_gateway_url(session, GATE) == PUBLIC_URL
+    status, info = http_get(f"{gw.url}/info")
+    assert status == 200 and info["gate_accounts"] == [GATE] and info["public_url"] == PUBLIC_URL, info
+    assert info["gate_account"] == GATE and info["pools"] == ["default"], info
     status, body = http_get(f"{gw.url}/sync-status")
     assert status == 200 and body["last_block_num"] == head, body
     assert body["last_block_time"], body
@@ -478,8 +551,9 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert scalar(session, "SELECT tier FROM lite_gateway.identities WHERE did='did:lite:alice'") is not None
 
     # ---- second reply, already registered: no register_tx, waits out the 3s reply interval ----
+    r2_request = tmp_path / "r2-request.json"
     rc, r2 = gw.client("reply", "--identity", str(alice), "--name", "alice", "--parent", "initminer/base",
-                       "--body", "second reply")
+                       "--body", "second reply", "--save-request", str(r2_request), "--expiration-min", "30")
     assert rc == 0 and r2["ok"] is True, r2
     assert r2["permlink"] != r1["permlink"]
 
@@ -572,19 +646,50 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
 
     # ---- edit alice's first reply: a new version, attested again -> still current ----
     before = bridge_post(session, GATE, r1["permlink"])
+    e1_request = tmp_path / "e1-request.json"
     rc, e1 = gw.client("edit", "--identity", str(alice), "--name", "alice", "--l1-author", GATE,
                        "--permlink", r1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
-                       "--body", "hello again, edited", "--tags", "test")
+                       "--body", "hello again, edited", "--tags", "test", "--save-request", str(e1_request))
     assert rc == 0 and e1["ok"] is True and e1["permlink"] == r1["permlink"], e1
     settle(init_node, haf_node)
     after = bridge_post(session, GATE, r1["permlink"])
     assert after["current_hash"] != before["current_hash"], (before, after)
     assert after["is_current"] is True, after
+    # the same edit again (an attestation is public on chain): relayed once
+    status, replayed = http_post(f"{gw.url}/edit", json.loads(e1_request.read_text()))
+    assert status == 409 and replayed["code"] == "replayed", replayed
+    assert scalar(session, "SELECT count(*) FROM lite_gateway.relayed_digests WHERE app=:a", a=LP) >= 1
+
+    # ---- bert attests alice's permlink for his own name: not hers to edit, not his to post ----
+    bert = tmp_path / "bert.json"
+    rc, joined = gw.client("reply", "--identity", str(bert), "--name", "bert", "--parent", "initminer/base",
+                           "--body", "bert joins")
+    assert rc == 0 and joined["ok"] is True, joined
+    settle(init_node, haf_node)
+    hijack = tmp_path / "bert-hijack.json"
+    rc, not_owner = gw.client("edit", "--identity", str(bert), "--name", "bert", "--l1-author", GATE,
+                              "--permlink", r1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                              "--body", "bert was here", "--save-request", str(hijack))
+    assert rc == 1 and not_owner["code"] == "not_owner", not_owner
+    signed = json.loads(hijack.read_text())
+    status, taken = http_post(f"{gw.url}/reply", {k: signed[k] for k in ("attester", "comment", "attest_tx")})
+    assert status == 409 and taken["code"] == "permlink_taken", taken
+    assert scalar(session, "SELECT replies FROM lite_gateway.quota_ledger WHERE did='did:lite:bert' "
+                           "ORDER BY day DESC LIMIT 1") == 1
+    settle(init_node, haf_node)
+    unchanged = bridge_post(session, GATE, r1["permlink"])
+    assert unchanged["current_hash"] == after["current_hash"] and unchanged["is_current"] is True, unchanged
+    assert attested_did(session, GATE, r1["permlink"]) == "did:lite:alice"
+    assert rpc(hive_api_of(init_node), "database_api.find_comments",
+               {"comments": [[GATE, r1["permlink"]]]})["comments"][0]["body"] == "hello again, edited"
 
     # ---- delete the root post p1 (no replies, no votes): hived deletes it ----
+    d1_request = tmp_path / "d1-request.json"
     rc, d1 = gw.client("delete", "--identity", str(alice), "--name", "alice", "--l1-author", GATE,
-                       "--permlink", p1["permlink"], "--parent-permlink", "test")
+                       "--permlink", p1["permlink"], "--parent-permlink", "test", "--save-request", str(d1_request))
     assert rc == 0 and d1["ok"] is True and d1["mode"] == "l1_delete", d1
+    status, replayed = http_post(f"{gw.url}/delete", json.loads(d1_request.read_text()))
+    assert status == 409 and replayed["code"] == "replayed", replayed
     settle(init_node, haf_node)
     deleted = bridge_post(session, GATE, p1["permlink"])
     assert deleted["deleted_block"] is not None and deleted["retracted_block"] is not None, deleted
@@ -607,6 +712,11 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert tombstoned["is_current"] is True, tombstoned
     assert scalar(session, "SELECT delete_mode FROM lite_gateway.posts WHERE l1_author=:a AND permlink=:p",
                   a=GATE, p=r2["permlink"]) == "tombstone"
+    # the deleted reply's original request again cannot bring it back
+    status, taken = http_post(f"{gw.url}/reply", json.loads(r2_request.read_text()))
+    assert status == 409 and taken["code"] == "permlink_taken", taken
+    settle(init_node, haf_node)
+    assert bridge_post(session, GATE, r2["permlink"])["current_hash"] == tombstoned["current_hash"]
 
     # ---- /l2: alice relays lite_social ops signed with her posting key ----
     _, info = gw.client("info")
@@ -616,9 +726,9 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     sent = tmp_path / "follow-tx.json"
     rc, f1 = gw.client(*follow, "--args", json.dumps({"following": "did:lite:bob"}), "--save-tx", str(sent))
     assert rc == 0 and f1 == {"ok": True, "trx_id": f1["trx_id"], "gate": GATE, "app": LS}, f1
-    # the same signed tx again: the gateway relays it; the app's receipt refuses the duplicate
+    # the same signed tx again: relayed once, the replay neither broadcast nor counted
     rc, f2 = gw.client("l2", "--tx", str(sent))
-    assert rc == 0 and f2["ok"] is True and f2["trx_id"] != f1["trx_id"], f2
+    assert rc == 1 and f2["code"] == "replayed", f2
     rc, wrong_key = gw.client(*follow, "--args", json.dumps({"following": "did:lite:carol"}), "--other-key")
     assert rc == 1 and wrong_key["code"] == "auth_failed", wrong_key
     rc, hive_actor = gw.client(*follow, "--args", json.dumps({"following": "did:lite:bob"}),
@@ -627,7 +737,7 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     rc, unlisted = gw.client("l2", "--identity", str(alice), "--name", "alice", "--method", "community_set_role",
                              "--args", json.dumps({"community": "hive-1", "account": "did:lite:bob", "role": "mod"}))
     assert rc == 1 and unlisted["code"] == "method_not_relayed", unlisted
-    for i in range(L2_RATE_MAX - 2):
+    for i in range(L2_RATE_MAX - 1):
         rc, more = gw.client(*follow, "--args", json.dumps({"following": f"did:lite:friend{i}"}))
         assert rc == 0 and more["ok"] is True, more
     rc, limited = gw.client(*follow, "--args", json.dumps({"following": "did:lite:dave"}))
@@ -636,7 +746,7 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     on_chain = relayed_custom_jsons(session, LS)
     assert len(on_chain) == L2_RATE_MAX, on_chain  # the refused relays broadcast nothing
     assert all(op["auths"] == [GATE] for op in on_chain), on_chain
-    assert on_chain[0]["json"] == sent.read_text() and on_chain[1]["json"] == sent.read_text(), on_chain
+    assert [op["json"] for op in on_chain].count(sent.read_text()) == 1, on_chain
     assert scalar(session, "SELECT count(*) FROM lite_gateway.l2_relays WHERE did='did:lite:alice' "
                            "AND app=:a AND methods = ARRAY['follow'] AND trx_id IS NOT NULL", a=LS) == L2_RATE_MAX
 
@@ -719,10 +829,148 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     assert scalar(session, "SELECT count(*) FROM lite_gateway.l2_relays WHERE did='did:lite:erin' "
                            "AND budget='authority' AND trx_id IS NOT NULL") == AUTHORITY_RATE_MAX
 
+    _post_authority(gw, init_node, haf_node, session, tmp_path)
+
+
+def _post_authority(gw: Gateway, init_node: Any, haf_node: Any, session: Any, tmp_path: Path) -> None:
+    """Posts, edits and deletes are checked against the lite account's authority, not a pinned key."""
+    grace = tmp_path / "grace.json"
+    rc, g1 = gw.client("reply", "--identity", str(grace), "--name", "grace", "--parent", "initminer/base",
+                       "--body", "grace joins")
+    assert rc == 0 and g1["ok"] is True, g1
+    rc, g2 = gw.client("reply", "--identity", str(grace), "--name", "grace", "--parent", "initminer/base",
+                       "--body", "grace replies again")
+    assert rc == 1 and g2["code"] == "relay_unavailable", g2  # registered here, not indexed yet
+    head = settle(init_node, haf_node)
+    rc, g2 = gw.client("reply", "--identity", str(grace), "--name", "grace", "--parent", "initminer/base",
+                       "--body", "grace replies again")
+    assert rc == 0 and g2["ok"] is True, g2
+
+    # a key outside grace's posting authority: refused before anything is broadcast or counted
+    stranger = tmp_path / "stranger.json"
+    rc, impostor = gw.client("reply", "--identity", str(grace), "--name", "grace", "--parent", "initminer/base",
+                             "--body", "not grace at all", "--sign-with", str(stranger))
+    assert rc == 1 and impostor["code"] == "auth_failed", impostor
+    rc, root_impostor = gw.client("post", "--identity", str(grace), "--name", "grace", "--category", "test",
+                                  "--title", "not grace either", "--body", "not grace's root post",
+                                  "--sign-with", str(stranger))
+    assert rc == 1 and root_impostor["code"] == "auth_failed", root_impostor
+    settle(init_node, haf_node)
+    bodies = [op["body"] for op in chain_ops(session, "comment_operation", head)]
+    assert "not grace at all" not in bodies and "not grace's root post" not in bodies, bodies
+    assert scalar(session, "SELECT replies FROM lite_gateway.quota_ledger WHERE did='did:lite:grace' "
+                           "ORDER BY day DESC LIMIT 1") == 2
+    assert scalar(session, "SELECT root_posts FROM lite_gateway.quota_ledger WHERE did='did:lite:grace' "
+                           "ORDER BY day DESC LIMIT 1") == 0
+
+    # someone else's post: not_owner with grace's own key, auth_failed with a key in nobody's authority
+    edit_alices = ("edit", "--identity", str(grace), "--name", "grace", "--l1-author", GATE,
+                   "--permlink", scalar(session, "SELECT permlink FROM lite_gateway.posts WHERE did='did:lite:alice' "
+                                                 "AND kind='reply' AND deleted_at IS NULL ORDER BY created_at LIMIT 1"),
+                   "--parent-author", "initminer", "--parent-permlink", "base", "--body", "hijacked")
+    rc, not_owner = gw.client(*edit_alices)
+    assert rc == 1 and not_owner["code"] == "not_owner", not_owner
+    rc, nobody = gw.client(*edit_alices, "--sign-with", str(stranger))
+    assert rc == 1 and nobody["code"] == "auth_failed", nobody
+
+    # a phone key added to grace's posting authority after her posts edits and deletes them
+    phone = tmp_path / "grace-phone.json"
+    rc, added = gw.client("authority-edit", "--identity", str(grace), "--name", "grace", "--action", "add-device",
+                          "--key", str(phone))
+    assert rc == 0 and added["ok"] is True, added
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, added["trx_id"]) == "applied"
+    before = bridge_post(session, GATE, g1["permlink"])
+    rc, edited = gw.client("edit", "--identity", str(grace), "--name", "grace", "--l1-author", GATE,
+                           "--permlink", g1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                           "--body", "grace edits from her phone", "--sign-with", str(phone))
+    assert rc == 0 and edited["ok"] is True, edited
+    # two keys of the authority: the phone retracts, the original key attests the tombstone
+    rc, deleted = gw.client("delete", "--identity", str(grace), "--name", "grace", "--l1-author", GATE,
+                            "--permlink", g2["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                            "--sign-with", str(phone), "--tombstone-sign-with", str(posting_key_file(grace, tmp_path)))
+    assert rc == 0 and deleted["ok"] is True and deleted["mode"] == "l1_delete", deleted
+    settle(init_node, haf_node)
+    after = bridge_post(session, GATE, g1["permlink"])
+    assert after["current_hash"] != before["current_hash"] and after["is_current"] is True, (before, after)
+    assert bridge_post(session, GATE, g2["permlink"])["retracted_block"] is not None
+
+    # henry lists grace as an account member of his posting authority: grace's key acts for henry
+    henry = tmp_path / "henry.json"
+    rc, h1 = gw.client("reply", "--identity", str(henry), "--name", "henry", "--parent", "initminer/base",
+                       "--body", "henry joins")
+    assert rc == 0 and h1["ok"] is True, h1
+    settle(init_node, haf_node)
+    henry_posting = json.loads(henry.read_text())["postingPublicKey"]
+    delegated = {"weight_threshold": 1,
+                 "key_auths": [{"member": {"type": "secp256k1", "value": henry_posting}, "weight": 1}],
+                 "account_auths": [{"member": "did:lite:grace", "weight": 1}]}
+    rc, set_posting = gw.client("authority-edit", "--identity", str(henry), "--name", "henry", "--action", "set",
+                                "--role", "posting", "--authority", json.dumps(delegated))
+    assert rc == 0 and set_posting["ok"] is True, set_posting
+    settle(init_node, haf_node)
+    assert receipt_status(session, LA_SCHEMA, set_posting["trx_id"]) == "applied"
+    as_grace = ("--sign-with", str(posting_key_file(grace, tmp_path)))
+    rc, follow = gw.client("l2", "--identity", str(henry), "--name", "henry", "--method", "follow",
+                           "--app", LS, "--args", json.dumps({"following": "did:lite:alice"}), *as_grace)
+    assert rc == 0 and follow["ok"] is True, follow
+    rc, h2 = gw.client("reply", "--identity", str(henry), "--name", "henry", "--parent", "initminer/base",
+                       "--body", "henry, by grace's key", *as_grace)
+    assert rc == 0 and h2["ok"] is True, h2
+    rc, h_edit = gw.client("edit", "--identity", str(henry), "--name", "henry", "--l1-author", GATE,
+                           "--permlink", h1["permlink"], "--parent-author", "initminer", "--parent-permlink", "base",
+                           "--body", "henry, edited by grace's key", *as_grace)
+    assert rc == 0 and h_edit["ok"] is True, h_edit
+    settle(init_node, haf_node)
+    assert attested_did(session, GATE, h2["permlink"]) == "did:lite:henry"
+    assert bridge_post(session, GATE, h1["permlink"])["is_current"] is True
+
 
 # --------------------------------------------------------------------------- #
 # graduation + treasury
 # --------------------------------------------------------------------------- #
+def _gateway_url(gateways: list[Gateway], env: dict[str, str], init_node: Any, haf_node: Any, session: Any,
+                 tmp_path: Path) -> None:
+    """Restarts against the registration of the first start; leaves the last gateway running
+    (gateways[-1]) and `env` on the moved URL, so later starts broadcast nothing more."""
+    block = scalar(session, "SELECT registered_block FROM lite_posts.bridge_gates WHERE account_name=:a", a=GATE)
+
+    def start(label: str, url: str) -> Gateway:
+        for running in gateways:
+            running.stop()
+        started = Gateway(tmp_path, {**env, "LITE_GATEWAY_PORT": str(free_port()), "LITE_GATEWAY_PUBLIC_URL": url},
+                          tmp_path / f"gateway-url-{label}.log")
+        gateways.append(started)
+        started.wait_ready()
+        settle(init_node, haf_node)
+        return started
+
+    # ---- the same URL: nothing to broadcast ----
+    gw = start("same", PUBLIC_URL)
+    assert outcomes(gw) == ["already_registered"], gw.log_path.read_text()
+    assert len(register_gates(session)) == 1
+
+    # ---- a relative URL: never published, nothing re-broadcast, one warning ----
+    gw = start("relative", "/lite-gateway-api")
+    assert outcomes(gw) == ["already_registered"], gw.log_path.read_text()
+    assert gw.log_path.read_text().count("LITE_GATEWAY_PUBLIC_URL is not publishable") == 1
+    assert len(register_gates(session)) == 1
+    assert indexed_gateway_url(session, GATE) == PUBLIC_URL
+    _, info = http_get(f"{gw.url}/info")
+    assert info["public_url"] == "/lite-gateway-api", info
+
+    # ---- a new URL: ONE register_gate with it; lite_posts moves the URL, not registered_block ----
+    gw = start("moved", MOVED_URL)
+    assert outcomes(gw) == ["url_updated"], gw.log_path.read_text()
+    assert register_gates(session)[1:] == [{"account": GATE, "gateway_url": MOVED_URL}]
+    assert indexed_gateway_url(session, GATE) == MOVED_URL
+    assert scalar(session, "SELECT registered_block FROM lite_posts.bridge_gates WHERE account_name=:a",
+                  a=GATE) == block
+    _, info = http_get(f"{gw.url}/info")
+    assert info["gate_accounts"] == [GATE] and info["public_url"] == MOVED_URL, info
+    env["LITE_GATEWAY_PUBLIC_URL"] = MOVED_URL
+
+
 def chain_ops(session: Any, op_name: str, after_block: int) -> list[JsonDict]:
     """The bodies of the operations of one type after a block, oldest first."""
     return [json.loads(body)["value"] for body, in session.execute(text(
@@ -742,7 +990,7 @@ def wait_for_pass(gw: Gateway, timeout: float = 60) -> JsonDict:
 
 def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, haf_node: Any, session: Any,
                 tmp_path: Path) -> None:
-    gw = gateways[0]
+    gw = gateways[-1]
     hive_api = env["LITE_GATEWAY_HIVE_API"]
     alice, erin, carol, frank = (tmp_path / f"{n}.json" for n in ("alice", "erin", "carol", "frank"))
 
@@ -874,6 +1122,12 @@ def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, ha
                                           (alice, "alice", "erin", "name_taken")):
         rc, refused = graduate(gw, identity, name, account)
         assert rc == 1 and refused["code"] == code, (account, refused)
+    # the link decides the new account's keys: the owner authority signs it, on /graduate and /l2
+    posting_link = tmp_path / "alice-posting-link.json"
+    rc, by_posting = graduate(gw, alice, "alice", "alice", "--sign-with", "posting", "--save-tx", str(posting_link))
+    assert rc == 1 and by_posting["code"] == "auth_failed", by_posting
+    rc, by_posting = gw.client("l2", "--tx", str(posting_link))
+    assert rc == 1 and by_posting["code"] == "auth_failed", by_posting
     assert attempts() == 0
 
     # ---- alice graduates from the claimed credit ----
@@ -881,13 +1135,15 @@ def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, ha
     rc, done = graduate(gw, alice, "alice", "alice", "--save-tx", str(link_tx))
     assert rc == 0 and done["path"] == "claimed" and done["account"] == "alice", done
     assert done["link_trx_id"], done
+    keys = json.loads((tmp_path / "alice-l1-keys.json").read_text())
+    assert done["keys"] == {role: keys[role]["publicKey"] for role in ("owner", "active", "posting", "memo")}, done
+    # one account per DID: the second graduation names the first (linked, or created and not yet linked)
     rc, again = graduate(gw, alice, "alice", "alice-two")
-    assert rc == 1 and again["code"] == "rate_limited", again
+    assert rc == 1 and again["code"] == "not_eligible" and "already graduated to alice" in again["message"], again
     rc, capped = graduate(gw, erin, "erin", "erin")
     assert rc == 1 and capped["code"] == "daily_cap", capped
     settle(init_node, haf_node)
     alice_l1 = l1_existing(hive_api, "alice")
-    keys = json.loads((tmp_path / "alice-l1-keys.json").read_text())
     for role in ("owner", "active", "posting"):
         assert alice_l1[role]["key_auths"] == [[keys[role]["publicKey"], 1]], alice_l1
     assert alice_l1["memo_key"] == keys["memo"]["publicKey"], alice_l1
