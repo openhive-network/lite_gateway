@@ -140,6 +140,67 @@ describe('authority builders over a recorded GET /names/{name}/authority', () =>
   });
 });
 
+/** `current` with one member appended to `role`'s members. */
+function withMember(role: 'owner' | 'posting', member: unknown): LiteAuthorityView {
+  const roleView = current.roles[role];
+  if (!roleView) throw new Error(`the recorded answer has no ${role} role`);
+  const crafted: unknown = {
+    ...current,
+    roles: { ...current.roles, [role]: { ...roleView, members: [...roleView.members, member] } }
+  };
+  if (!isAuthorityView(crafted)) throw new Error('the crafted authority answer has no roles');
+  return crafted;
+}
+
+describe('authority builders refuse a member that is not exactly a key or an account member', () => {
+  const malformed: [string, unknown, RegExp][] = [
+    [
+      'an account member that also carries type and value',
+      { account: 'x', type: 'secp256k1', value: NEW_KEY, weight: 1, effective_until: null, active: true },
+      /member 4 is neither/
+    ],
+    ['an account member that also carries value', { account: 'x', value: NEW_KEY, weight: 1 }, /member 4 is neither/],
+    ['a non-string account', { account: 42, weight: 1 }, /member 4 is neither/],
+    ['a key member of another type', { type: 'ed25519', value: NEW_KEY, weight: 1 }, /member 4 is neither/],
+    [
+      'a key member without a value',
+      { type: 'secp256k1', weight: 1, expires: null, meta: null },
+      /member 4 is neither/
+    ],
+    ['a member with neither account nor type', { value: NEW_KEY, weight: 1 }, /member 4 is neither/],
+    [
+      'a key member of weight 0',
+      { type: 'secp256k1', value: NEW_KEY, weight: 0, expires: null, meta: null },
+      /member 4 has no positive integer weight/
+    ],
+    [
+      'an account member of fractional weight',
+      { account: 'did:hive:bob', weight: 0.5 },
+      /member 4 has no positive integer weight/
+    ]
+  ];
+
+  it.each(malformed)('addDevice, renewDevice and removeDevice refuse %s in posting', (_, member, message) => {
+    const crafted = withMember('posting', member);
+    const posting = new RegExp(`posting ${message.source}`);
+    expect(() =>
+      addDevice({ name: NAME, current: crafted, deviceKey: NEW_KEY, expires: '2027-01-01T00:00:00' })
+    ).to.throw(posting);
+    expect(() =>
+      renewDevice({ name: NAME, current: crafted, deviceKey: LAPTOP, expires: '2027-01-01T00:00:00' })
+    ).to.throw(posting);
+    expect(() => removeDevice({ name: NAME, current: crafted, deviceKey: LAPTOP })).to.throw(posting);
+  });
+
+  it.each(malformed)('enrollRoot refuses %s in owner', (_, member, message) => {
+    const crafted = withMember('owner', member);
+    const owner = new RegExp(`owner ${message.source.replace('member 4', 'member 1')}`);
+    expect(() => enrollRoot({ name: NAME, current: crafted, rootKey: { key: NEW_KEY, signer: SIGNER } })).to.throw(
+      owner
+    );
+  });
+});
+
 describe('readAuthority', () => {
   it("GETs the gateway's /names/{name}/authority, or rejects with not_found", async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(current));
