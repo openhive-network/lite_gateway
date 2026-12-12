@@ -29,9 +29,7 @@ variables:
   L2_FRAMEWORK_PROJECT: 'hive/l2_framework'
   L2_FRAMEWORK_COMMIT: 'master'
   LITE_ACCOUNT_PROJECT: 'hive/lite_account'
-  # aidev/integration until lite_account#18 (the owner-signed link with keys, which /graduate
-  # produces) reaches master; then back to master
-  LITE_ACCOUNT_COMMIT: 'aidev/integration'
+  LITE_ACCOUNT_COMMIT: 'master'
   LITE_POSTS_PROJECT: 'hive/lite_posts'
   LITE_POSTS_COMMIT: 'master'
   # lite_posts depends on reputation_tracker (context `reptracker_app`), installed before it;
