@@ -132,8 +132,7 @@ async function l2App(failWith?: Error) {
       if (failWith) throw failWith;
       broadcasts.push({ gate: gate.account, app, json });
       return `trx-${broadcasts.length}`;
-    },
-    commentExists: async () => false
+    }
   };
   const deps: RelayDeps = {
     cfg,

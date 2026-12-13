@@ -139,7 +139,8 @@ Eric Frias, lite_gateway#34 (the overwrite and the replay fixed together, one re
   as an edit, so `/reply`, `/post` and a dequeued root post refuse (`permlink_taken`) any
   permlink of the gate this gateway booked (live, of any lite account, or deleted) and any
   comment of the gate on chain. The chain is read from `lite_posts.bridge_posts` first and
-  from hived's `database_api.find_comments` otherwise: lite_posts indexes only gate comments
+  from HAF's account operations otherwise (lite_gateway#43: hived removed
+  `database_api.find_comments` in 1.28.6): lite_posts indexes only gate comments
   carrying a bridge marker, so it can prove a permlink taken but never free. Edits go through
   `/edit` only.
 - This replaces "replays are not the gateway's business" (`/l2`): every lite-signed

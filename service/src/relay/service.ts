@@ -5,7 +5,7 @@ import type { L2Envelope } from '../chain/hive';
 import type { GateKey, GatewayConfig } from '../config';
 import type { Db } from '../db/client';
 import { claimGateway, releaseGateway, type PostKind } from '../db/gateways';
-import { bridgedPostIndexed, l1AccountExists, liteNameExists } from '../db/haf';
+import { bridgedPostIndexed, l1AccountExists, l1CommentOperationExists, liteNameExists } from '../db/haf';
 import { consumeQuota, markRegistered, refundQuota, touchIdentity, type IdentityState } from '../db/identities';
 import {
   bookPost,
@@ -134,18 +134,21 @@ async function chainComment(
   deps: RelayDeps,
   gate: string,
   permlink: string
-): Promise<'lite_posts' | 'hived' | undefined> {
-  // lite_posts answers without a round trip when it indexed the comment, but it indexes only
-  // marker-carrying gate comments (and lags head), so only hived can say the permlink is free.
+): Promise<'lite_posts' | 'haf' | undefined> {
+  // lite_posts answers without the wider HAF read when it indexed the comment, but it indexes
+  // only marker-carrying gate comments (and lags head), so only HAF's operations can say the
+  // permlink is free. HAF misses a comment broadcast to hived but not yet in a synced block;
+  // this gateway's own such posts are booked (findPost), so only a comment the gate sent
+  // elsewhere within the last block or so can slip past.
   if (await bridgedPostIndexed(deps.db, gate, permlink)) return 'lite_posts';
   let exists: boolean;
   try {
-    exists = await deps.broadcaster.commentExists(gate, permlink);
+    exists = await l1CommentOperationExists(deps.db, gate, permlink);
   } catch (error) {
-    deps.log.error({ err: error, gate, permlink }, 'hived did not answer find_comments');
-    return fail('relay_unavailable', 'cannot check the permlink against hived; retry shortly');
+    deps.log.error({ err: error, gate, permlink }, "HAF did not answer the gate's comment operations");
+    return fail('relay_unavailable', 'cannot check the permlink against HAF; retry shortly');
   }
-  return exists ? 'hived' : undefined;
+  return exists ? 'haf' : undefined;
 }
 
 /**
