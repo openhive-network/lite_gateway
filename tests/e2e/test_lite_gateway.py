@@ -680,8 +680,8 @@ def _run(gw: Gateway, init_node, haf_node, session, tmp_path: Path, chain_id: st
     unchanged = bridge_post(session, GATE, r1["permlink"])
     assert unchanged["current_hash"] == after["current_hash"] and unchanged["is_current"] is True, unchanged
     assert attested_did(session, GATE, r1["permlink"]) == "did:lite:alice"
-    assert rpc(hive_api_of(init_node), "database_api.find_comments",
-               {"comments": [[GATE, r1["permlink"]]]})["comments"][0]["body"] == "hello again, edited"
+    assert [op["body"] for op in chain_ops(session, "comment_operation", 0)
+            if (op["author"], op["permlink"]) == (GATE, r1["permlink"])][-1] == "hello again, edited"
 
     # ---- delete the root post p1 (no replies, no votes): hived deletes it ----
     d1_request = tmp_path / "d1-request.json"
