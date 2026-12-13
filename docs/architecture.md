@@ -28,7 +28,7 @@ browser (@hiveio/lite-account)             lite_gateway service                 
 | `db/posts.ts`                      | what we relayed, for edit/delete ownership                                                                                    |
 | `db/root-queue.ts`                 | `root_queue` rows: atomic state transitions, gate reservations                                                                |
 | `db/l2-relays.ts`                  | `l2_relays`: relayed L2 transactions, the per-DID rate windows per budget (atomic take / complete / drop)                     |
-| `db/haf.ts`                        | reads from the HAF apps and views (`l2.resolve_authority` at lite_account's head block; `authority_view`)                     |
+| `db/haf.ts`                        | reads from the HAF apps and views (`l2.resolve_authority`; `authority_view`); a gate's comments, copied into `gate_comments`  |
 | `chain/*`                          | wax chain, bridged comment / delete transactions, `register_gate`                                                             |
 | `captcha.ts`                       | `CaptchaVerifier` interface; `none`, Cloudflare Turnstile                                                                     |
 | `routes/*`, `app.ts`, `openapi.ts` | the HTTP surface                                                                                                              |
