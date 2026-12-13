@@ -128,7 +128,8 @@ before is `replayed` after step 4, before the ban and the windows; it counts aga
    `auth_failed` receipt. An account registered moments ago and not indexed yet has no
    authority, so it is refused;
 5. a ban (`banned`), the client brake (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT`, shared with the
-   other relay routes) and the per-DID limit: `LITE_GATEWAY_AUTHORITY_RATE` (default 10 per
+   other relay routes; the IP is the left-most `X-Forwarded-For` entry, see README, "Client
+   address") and the per-DID limit: `LITE_GATEWAY_AUTHORITY_RATE` (default 10 per
    3600 s, `limits.l2.authority_rate`) for a transaction carrying `update_authority`,
    `LITE_GATEWAY_L2_RATE` (default 30 per 600 s, `limits.l2.rate`) for every other one; the two
    windows are separate (`rate_limited` + `retry_after_s`). No CAPTCHA: the account passed it

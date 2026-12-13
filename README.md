@@ -97,6 +97,43 @@ only. A relative URL is never published: registration goes out without it, nothi
 re-broadcast, and the gateway warns once. A lite_posts without the `gateway_url` column (older
 than lite_posts#22) is treated the same way, with a warning naming the upgrade.
 
+### Client address
+
+Fastify runs with `trustProxy: true` (`service/src/app.ts`), so `request.ip` is the
+**left-most** `X-Forwarded-For` entry. It keys the per-IP relay brake
+(`LITE_GATEWAY_RATE_LIMIT_IP` within `LITE_GATEWAY_RATE_LIMIT_WINDOW_S`) and is the CAPTCHA's
+`remoteip`. The gateway keeps no trusted-proxy list on purpose: the edge owns that knowledge.
+Behind an edge that passes a caller's header through, a caller chooses its own address
+(`X-Forwarded-For: 203.0.113.9` lands left of the real one) and escapes the brake.
+
+The edge must therefore hand the gateway a normalised header: the client address as the edge
+determined it, with forwarding headers from untrusted callers discarded.
+
+- haf_api_node's Caddy does this: `header_up X-Forwarded-For {client_ip}`, where `{client_ip}`
+  is resolved right to left over `CADDY_TRUSTED_PROXIES` (haf_api_node#166).
+- An nginx front does it with a `geo` of trusted peer ranges and a `map` that keeps the chain
+  for them and replaces it with the peer address for everyone else (`geo`/`map` in `http`,
+  `proxy_set_header` in the gateway's `location`):
+
+  ```nginx
+  geo $xff_trusted {
+      default          0;
+      198.51.100.0/24  1;   # trusted relays' egress ranges
+  }
+  map $xff_trusted $lite_xff { 1 $proxy_add_x_forwarded_for; default $remote_addr; }
+  proxy_set_header X-Forwarded-For $lite_xff;
+  ```
+
+- Any other edge (a bare nginx, an ALB, Cloudflare in front of Caddy) needs the equivalent.
+
+A relay that legitimately forwards a browser's address, e.g. a Denser instance on another host
+calling this gateway, must be a trusted peer at the edge: its egress address in
+`CADDY_TRUSTED_PROXIES`, or in the nginx `geo`. Otherwise all of its users share the relay's own
+address and one brake bucket. A trusted relay must itself send a normalised header, since its
+left-most entry is taken as is. A CDN in the trusted list (Cloudflare) **appends** to the
+caller's header rather than replacing it, so trusting the CDN is not enough: the edge must
+rewrite the header (`{client_ip}`, `$remote_addr`), not merely pass the CDN's on.
+
 ### Dependency versions
 
 `@hiveio/wax`, `typescript` and `tsx` come from hive/common-ci-configuration's pnpm catalogs
