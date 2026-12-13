@@ -14,7 +14,7 @@ import { pino } from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { noneCaptcha } from '../src/captcha';
 import type { GatewayConfig } from '../src/config';
-import { createDb, type Db } from '../src/db/client';
+import { createDb, type Db, type Queryable } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
 import { bridgeGatesIndexUrl, indexedGate, l1CommentOperationExists } from '../src/db/haf';
 import {
@@ -52,6 +52,9 @@ const digest = (): RelayedDigest => ({
   expiration: l2Expiration(10)
 });
 
+/** The stand-in HAF's irreversible block; an operation in a later block is reversible. */
+const STAND_IN_IRREVERSIBLE = 100;
+
 /**
  * A bare PostgreSQL has neither HAF nor the lite apps (.aidev/test-stack.compose.yml). Stand
  * in for what a new post's admission reads of them: `names` indexed by lite_account at head
@@ -86,9 +89,19 @@ async function standInLiteApps(db: Db, names: string[]): Promise<() => Promise<v
     `INSERT INTO hafd.operation_types VALUES (0, 'hive::protocol::vote_operation'), (1, 'hive::protocol::comment_operation')`
   );
   await db.query(`CREATE TABLE hive.accounts_view (id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL)`);
-  await db.query(`CREATE TABLE hive.operations_view (id BIGSERIAL PRIMARY KEY, op_type_id SMALLINT, body_value JSONB)`);
   await db.query(
-    `CREATE TABLE hive.account_operations_view (account_id INT NOT NULL, operation_id BIGINT NOT NULL, op_type_id SMALLINT NOT NULL)`
+    `CREATE TABLE hive.operations_view (id BIGSERIAL PRIMARY KEY, block_num INT NOT NULL, op_type_id SMALLINT, body_value JSONB)`
+  );
+  await db.query(
+    `CREATE TABLE hive.account_operations_view (account_id INT NOT NULL, account_op_seq_no INT NOT NULL,
+       operation_id BIGINT NOT NULL, op_type_id SMALLINT NOT NULL, block_num INT NOT NULL,
+       UNIQUE (account_id, account_op_seq_no) INCLUDE (op_type_id))`
+  );
+  await db.query(`CREATE TABLE hafd.hive_state (consistent_block INT)`);
+  await db.query(`INSERT INTO hafd.hive_state VALUES (${STAND_IN_IRREVERSIBLE})`);
+  await db.query(
+    `CREATE FUNCTION hive.app_get_irreversible_block() RETURNS INT
+       LANGUAGE sql STABLE AS 'SELECT COALESCE((SELECT consistent_block FROM hafd.hive_state), 0)'`
   );
   return async () => {
     await db.query(`DROP SCHEMA lite_account, l2, hafd, lite_posts, hive CASCADE`);
@@ -96,18 +109,31 @@ async function standInLiteApps(db: Db, names: string[]): Promise<() => Promise<v
 }
 
 /**
- * One operation of `type` (a hive::protocol name) with `body` in standInLiteApps' HAF, in the
- * account operations of each of `accounts` (as HAF lists it for every account it impacts).
+ * One operation of `type` (a hive::protocol name) with `body` in standInLiteApps' HAF, in block
+ * `blockNum` (by default an irreversible one), in the account operations of each of `accounts`
+ * (as HAF lists it for every account it impacts, numbered in each account's sequence).
+ * Returns the operation's id.
  */
-async function standInOperation(db: Db, type: string, body: Record<string, string>, accounts: string[]): Promise<void> {
+async function standInOperation(
+  db: Db,
+  type: string,
+  body: Record<string, string>,
+  accounts: string[],
+  blockNum = STAND_IN_IRREVERSIBLE
+): Promise<number> {
   await db.query(`INSERT INTO hive.accounts_view (name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, [accounts]);
-  await db.query(
+  const rows = await db.query<{ id: number }>(
     `WITH t AS (SELECT id FROM hafd.operation_types WHERE name = $1),
-          o AS (INSERT INTO hive.operations_view (op_type_id, body_value) SELECT t.id, $2 FROM t RETURNING id, op_type_id)
-     INSERT INTO hive.account_operations_view SELECT a.id, o.id, o.op_type_id FROM o, hive.accounts_view a
-      WHERE a.name = ANY($3::text[])`,
-    [`hive::protocol::${type}`, body, accounts]
+          o AS (INSERT INTO hive.operations_view (block_num, op_type_id, body_value)
+                SELECT $4, t.id, $2 FROM t RETURNING id, op_type_id),
+          ao AS (INSERT INTO hive.account_operations_view
+                 SELECT a.id, COALESCE((SELECT max(x.account_op_seq_no) FROM hive.account_operations_view x
+                                         WHERE x.account_id = a.id), -1) + 1, o.id, o.op_type_id, $4
+                   FROM o, hive.accounts_view a WHERE a.name = ANY($3::text[]))
+     SELECT id FROM o`,
+    [`hive::protocol::${type}`, body, accounts, blockNum]
   );
+  return Number(rows[0]?.id);
 }
 
 describe.skipIf(!url)('lite_gateway schema (integration)', () => {
@@ -728,6 +754,8 @@ describe.skipIf(!url)('new-post admission (integration)', () => {
       )
     )[0]?.replies;
   const cleanup = async () => {
+    await db.query(`DELETE FROM lite_gateway.gate_comments WHERE author LIKE 'itest-%'`);
+    await db.query(`DELETE FROM lite_gateway.gate_comment_scans WHERE author LIKE 'itest-%'`);
     await db.query(`DELETE FROM lite_gateway.posts WHERE l1_author = $1`, [GATE]);
     await db.query(`DELETE FROM lite_gateway.gateways WHERE account = $1`, [GATE]);
     await db.query(`DELETE FROM lite_gateway.quota_ledger WHERE did LIKE 'did:lite:itest-n%'`);
@@ -749,6 +777,13 @@ describe.skipIf(!url)('new-post admission (integration)', () => {
   });
   afterAll(async () => {
     await cleanup();
+    if (standIn) {
+      // The stand-in HAF's ids start over the next time it is created.
+      await db.query(`DELETE FROM lite_gateway.gate_comments WHERE author IN (SELECT name FROM hive.accounts_view)`);
+      await db.query(
+        `DELETE FROM lite_gateway.gate_comment_scans WHERE author IN (SELECT name FROM hive.accounts_view)`
+      );
+    }
     await dropLiteApps();
     await db.end();
   });
@@ -813,6 +848,85 @@ describe.skipIf(!url)('new-post admission (integration)', () => {
     expect(await l1CommentOperationExists(db, GATE, 'itest-haf-voted')).to.equal(false);
     expect(await l1CommentOperationExists(db, GATE, 'itest-haf-absent')).to.equal(false);
     expect(await l1CommentOperationExists(db, 'itest-no-such-account', 'itest-haf-root')).to.equal(false);
+  });
+
+  it('counts a reversible comment until a fork drops it, and keeps the irreversible ones it read', async (ctx) => {
+    if (!standIn) ctx.skip();
+    const author = 'itest-fork';
+    const forget = async (id: number) => {
+      await db.query(`DELETE FROM hive.account_operations_view WHERE operation_id = $1`, [id]);
+      await db.query(`DELETE FROM hive.operations_view WHERE id = $1`, [id]);
+    };
+    const settled = await standInOperation(db, 'comment_operation', { author, permlink: 'itest-settled' }, [author]);
+    const reversible = STAND_IN_IRREVERSIBLE + 1;
+    const dropped = await standInOperation(
+      db,
+      'comment_operation',
+      { author, permlink: 'itest-dropped' },
+      [author],
+      reversible
+    );
+    expect(await l1CommentOperationExists(db, author, 'itest-settled')).to.equal(true);
+    expect(await l1CommentOperationExists(db, author, 'itest-dropped')).to.equal(true);
+
+    // The fork drops the reversible comment and gives its sequence number to another one.
+    await forget(dropped);
+    await standInOperation(db, 'comment_operation', { author, permlink: 'itest-refork' }, [author], reversible);
+    expect(await l1CommentOperationExists(db, author, 'itest-dropped')).to.equal(false);
+    expect(await l1CommentOperationExists(db, author, 'itest-refork')).to.equal(true);
+
+    // Irreversible comments are answered from the gateway's copy, not read from HAF again.
+    await forget(settled);
+    expect(await l1CommentOperationExists(db, author, 'itest-settled')).to.equal(true);
+  });
+
+  it('checks a free permlink of a gate with 50k comment operations in under 50 ms, reading no body of its history', async (ctx) => {
+    if (!standIn) ctx.skip();
+    const author = 'itest-busy-gate';
+    const history = 50_000;
+    await db.query(`INSERT INTO hive.accounts_view (name) VALUES ($1)`, [author]);
+    await db.query(
+      `WITH a AS (SELECT id FROM hive.accounts_view WHERE name = $1),
+            o AS (INSERT INTO hive.operations_view (block_num, op_type_id, body_value)
+                  SELECT $3, 1, jsonb_build_object('author', $1::text, 'permlink', 'itest-busy-' || g)
+                    FROM generate_series(1, $2::int) g RETURNING id)
+       INSERT INTO hive.account_operations_view
+       SELECT a.id, row_number() OVER (ORDER BY o.id) - 1, o.id, 1, $3 FROM o, a`,
+      [author, history, STAND_IN_IRREVERSIBLE]
+    );
+    await db.query(`ANALYZE hive.operations_view, hive.account_operations_view`);
+    // The first check of an author reads its whole history once.
+    expect(await l1CommentOperationExists(db, author, 'itest-busy-777')).to.equal(true);
+
+    const started = performance.now();
+    expect(await l1CommentOperationExists(db, author, 'itest-busy-free')).to.equal(false);
+    const elapsedMs = performance.now() - started;
+    expect(await l1CommentOperationExists(db, author, `itest-busy-${history}`)).to.equal(true);
+
+    const sent: { text: string; params?: unknown[] }[] = [];
+    const recording: Queryable = {
+      query: (text, params) => {
+        sent.push({ text, params });
+        return db.query(text, params);
+      }
+    };
+    await l1CommentOperationExists(recording, author, 'itest-busy-free');
+    const query = sent.find((q) => q.text.includes('hive.account_operations_view'));
+    const text = await db.query<{ 'QUERY PLAN': string }>(`EXPLAIN (ANALYZE, BUFFERS) ${query?.text}`, query?.params);
+    process.stdout.write(
+      `free permlink check of a ${history}-comment gate: ${elapsedMs.toFixed(1)} ms\n` +
+        `${text.map((r) => r['QUERY PLAN']).join('\n')}\n`
+    );
+    type PlanNode = { 'Relation Name'?: string; 'Actual Rows'?: number; 'Actual Loops'?: number; Plans?: PlanNode[] };
+    const [explained] = await db.query<{ 'QUERY PLAN': [{ Plan: PlanNode }] }>(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${query?.text}`,
+      query?.params
+    );
+    const bodiesRead = (node: PlanNode): number =>
+      (node['Relation Name'] === 'operations_view' ? (node['Actual Rows'] ?? 0) * (node['Actual Loops'] ?? 0) : 0) +
+      (node.Plans ?? []).reduce((sum, child) => sum + bodiesRead(child), 0);
+    expect(bodiesRead(explained?.['QUERY PLAN'][0].Plan ?? {})).to.equal(0);
+    expect(elapsedMs).to.be.lessThan(50);
   });
 
   it('refuses a gate comment the gateway never booked: indexed by lite_posts, or only in HAF', async (ctx) => {

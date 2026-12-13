@@ -242,7 +242,9 @@ sign_window_s }`; `depth: 0` means this gateway never queues.
 gate that this gateway booked (a live post of the same lite account: use `/edit`; another
 account's; or a deleted one, whoever attests it) and for any comment of the gate on chain the
 gateway never booked. The chain is read from `lite_posts.bridge_posts` first (a row answers
-and otherwise from HAF (the gate's `comment_operation`s in `hive.account_operations_view`):
+and otherwise from HAF (the gate's `comment_operation`s in `hive.account_operations_view`;
+the irreversible ones are copied into `lite_gateway.gate_comments`, so a check reads from HAF
+only the gate's operations since the previous check):
 lite_posts indexes only the gate comments carrying a bridge marker, so only HAF can say a
 permlink is free. HAF misses a comment broadcast to hived but not yet in a block it synced
 (this gateway's own in-flight posts are booked); a comment deleted on chain still counts as

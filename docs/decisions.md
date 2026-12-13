@@ -143,6 +143,21 @@ Eric Frias, lite_gateway#34 (the overwrite and the replay fixed together, one re
   `database_api.find_comments` in 1.28.6): lite_posts indexes only gate comments
   carrying a bridge marker, so it can prove a permlink taken but never free. Edits go through
   `/edit` only.
+- HAF has no index on a comment's permlink (hive_fork_manager indexes `hafd.operations` by
+  block and type only), so reading the gate's comment operations from HAF alone fetched the
+  body of every one the gate ever made, each new post (lite_gateway#45). The gateway keeps
+  its own copy instead, in its schema (not a HAF context): `lite_gateway.gate_comments`
+  holds the (author, permlink) of the gate's comments in irreversible blocks, and
+  `gate_comment_scans` the gate's `account_op_seq_no` they are copied up to. The check reads
+  from HAF only the gate's comment operations past that number (index range on
+  `hafd.account_operations (account_id, account_op_seq_no)`, one body per operation) and
+  copies the irreversible ones as it goes; reversible ones are answered but never copied,
+  since a fork can drop them and reuse their numbers. The first check of a gate after
+  install reads its whole history once; afterwards the cost is the operations since the
+  previous check. Measured on the stand-in database with a 50k-comment gate: 1.5 ms for a
+  free permlink, no operation body read (`EXPLAIN` in `db.integration.test.ts`), where the
+  read through the gate's history fetched all 50k bodies. Widening `lite_posts.bridge_posts`
+  to every gate comment was left out: it is another app's index and still lags head.
 - This replaces "replays are not the gateway's business" (`/l2`): every lite-signed
   transaction a relay route broadcasts (attestations, retractions, tombstone attestations,
   `/l2` transactions, the graduation link) is keyed by its L2 digest in
