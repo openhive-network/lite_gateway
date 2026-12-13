@@ -993,6 +993,8 @@ def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, ha
     gw = gateways[-1]
     hive_api = env["LITE_GATEWAY_HIVE_API"]
     alice, erin, carol, frank = (tmp_path / f"{n}.json" for n in ("alice", "erin", "carol", "frank"))
+    # _run enrolled root.json as erin's whole owner authority: her identity's own owner key no longer signs
+    as_erin_owner = ("--sign-with", str(tmp_path / "root.json"))
 
     def graduate(gateway: Gateway, identity: Path, name: str, account: str, *extra: str) -> tuple[int, JsonDict]:
         return gateway.client("graduate", "--identity", str(identity), "--name", name, "--account", account,
@@ -1140,7 +1142,7 @@ def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, ha
     # one account per DID: the second graduation names the first (linked, or created and not yet linked)
     rc, again = graduate(gw, alice, "alice", "alice-two")
     assert rc == 1 and again["code"] == "not_eligible" and "already graduated to alice" in again["message"], again
-    rc, capped = graduate(gw, erin, "erin", "erin")
+    rc, capped = graduate(gw, erin, "erin", "erin", *as_erin_owner)
     assert rc == 1 and capped["code"] == "daily_cap", capped
     settle(init_node, haf_node)
     alice_l1 = l1_existing(hive_api, "alice")
@@ -1163,7 +1165,7 @@ def _graduation(gateways: list[Gateway], env: dict[str, str], init_node: Any, ha
     # ---- erin graduates paid (cap raised): the creator pays exactly the fee ----
     gw = start("paid")
     before = units(l1_existing(hive_api, CREATOR)["balance"])
-    rc, paid = graduate(gw, erin, "erin", "erin")
+    rc, paid = graduate(gw, erin, "erin", "erin", *as_erin_owner)
     assert rc == 0 and paid["path"] == "paid" and paid["link_trx_id"], paid
     settle(init_node, haf_node)
     assert units(l1_existing(hive_api, CREATOR)["balance"]) == before - fee
