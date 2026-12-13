@@ -9,13 +9,14 @@ import {
   type CommentContent,
   type LiteIdentity
 } from '@hiveio/lite-account';
+import type { QueryResultRow } from 'pg';
 import { pino } from 'pino';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { noneCaptcha } from '../src/captcha';
 import type { GatewayConfig } from '../src/config';
 import { createDb, type Db } from '../src/db/client';
 import { claimGateway, nextGateway, releaseGateway, syncGateways } from '../src/db/gateways';
-import { bridgeGatesIndexUrl, indexedGate } from '../src/db/haf';
+import { bridgeGatesIndexUrl, indexedGate, l1CommentOperationExists } from '../src/db/haf';
 import {
   createdAccount,
   dropGraduation,
@@ -55,16 +56,20 @@ const digest = (): RelayedDigest => ({
  * A bare PostgreSQL has neither HAF nor the lite apps (.aidev/test-stack.compose.yml). Stand
  * in for what a new post's admission reads of them: `names` indexed by lite_account at head
  * block 1, an l2.resolve_authority that accepts any signer (the authority rule is covered
- * by the unit tests and the e2e), and an empty lite_posts.bridge_posts. Nothing is created on
- * a database that has any of the real schemas. Returns the cleanup.
+ * by the unit tests and the e2e), an empty lite_posts.bridge_posts, and the HAF relations
+ * the gate comment lookup reads, without operations (standInCommentOp adds them). Nothing is
+ * created on a database that has any of the real schemas. Returns the cleanup.
  */
 async function standInLiteApps(db: Db, names: string[]): Promise<() => Promise<void>> {
   const present = await db.query<{ present: boolean }>(
     `SELECT to_regnamespace('lite_account') IS NOT NULL OR to_regnamespace('l2') IS NOT NULL
-         OR to_regnamespace('hafd') IS NOT NULL OR to_regnamespace('lite_posts') IS NOT NULL AS present`
+         OR to_regnamespace('hafd') IS NOT NULL OR to_regnamespace('lite_posts') IS NOT NULL
+         OR to_regnamespace('hive') IS NOT NULL AS present`
   );
   if (present[0]?.present !== false) return async () => undefined;
-  await db.query(`CREATE SCHEMA lite_account; CREATE SCHEMA l2; CREATE SCHEMA hafd; CREATE SCHEMA lite_posts`);
+  await db.query(
+    `CREATE SCHEMA lite_account; CREATE SCHEMA l2; CREATE SCHEMA hafd; CREATE SCHEMA lite_posts; CREATE SCHEMA hive`
+  );
   await db.query(
     `CREATE TABLE lite_posts.bridge_posts (l1_author TEXT, permlink TEXT, PRIMARY KEY (l1_author, permlink))`
   );
@@ -76,9 +81,33 @@ async function standInLiteApps(db: Db, names: string[]): Promise<() => Promise<v
     `CREATE FUNCTION l2.resolve_authority(TEXT, TEXT, BYTEA[], INT, INT DEFAULT 4) RETURNS BOOLEAN
        LANGUAGE sql AS 'SELECT cardinality($3) > 0'`
   );
+  await db.query(`CREATE TABLE hafd.operation_types (id SMALLINT PRIMARY KEY, name TEXT UNIQUE NOT NULL)`);
+  await db.query(
+    `INSERT INTO hafd.operation_types VALUES (0, 'hive::protocol::vote_operation'), (1, 'hive::protocol::comment_operation')`
+  );
+  await db.query(`CREATE TABLE hive.accounts_view (id SERIAL PRIMARY KEY, name TEXT UNIQUE NOT NULL)`);
+  await db.query(`CREATE TABLE hive.operations_view (id BIGSERIAL PRIMARY KEY, op_type_id SMALLINT, body_value JSONB)`);
+  await db.query(
+    `CREATE TABLE hive.account_operations_view (account_id INT NOT NULL, operation_id BIGINT NOT NULL, op_type_id SMALLINT NOT NULL)`
+  );
   return async () => {
-    await db.query(`DROP SCHEMA lite_account, l2, hafd, lite_posts CASCADE`);
+    await db.query(`DROP SCHEMA lite_account, l2, hafd, lite_posts, hive CASCADE`);
   };
+}
+
+/**
+ * One operation of `type` (a hive::protocol name) with `body` in standInLiteApps' HAF, in the
+ * account operations of each of `accounts` (as HAF lists it for every account it impacts).
+ */
+async function standInOperation(db: Db, type: string, body: Record<string, string>, accounts: string[]): Promise<void> {
+  await db.query(`INSERT INTO hive.accounts_view (name) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING`, [accounts]);
+  await db.query(
+    `WITH t AS (SELECT id FROM hafd.operation_types WHERE name = $1),
+          o AS (INSERT INTO hive.operations_view (op_type_id, body_value) SELECT t.id, $2 FROM t RETURNING id, op_type_id)
+     INSERT INTO hive.account_operations_view SELECT a.id, o.id, o.op_type_id FROM o, hive.accounts_view a
+      WHERE a.name = ANY($3::text[])`,
+    [`hive::protocol::${type}`, body, accounts]
+  );
 }
 
 describe.skipIf(!url)('lite_gateway schema (integration)', () => {
@@ -447,8 +476,7 @@ describe.skipIf(!url)('root-post queue (integration)', () => {
       bridgedComment: async () => `itest-trx-${(trx += 1)}`,
       deleteComment: async () => 'unused',
       tombstoneComment: async () => 'unused',
-      relayL2: async () => 'unused',
-      commentExists: async () => false
+      relayL2: async () => 'unused'
     }
   });
   const users = {
@@ -657,8 +685,7 @@ describe.skipIf(!url)('new-post admission (integration)', () => {
     ...GRADUATION_OFF,
     logLevel: 'silent'
   };
-  /** Comments hived holds (`<author>/<permlink>`), and what was broadcast. */
-  const onChain = new Set<string>();
+  /** What was broadcast. */
   const broadcast: string[] = [];
   const deps = (captcha = noneCaptcha()): RelayDeps => ({
     cfg,
@@ -673,8 +700,7 @@ describe.skipIf(!url)('new-post admission (integration)', () => {
       },
       deleteComment: async () => 'unused',
       tombstoneComment: async () => 'unused',
-      relayL2: async () => 'unused',
-      commentExists: async (author, permlink) => onChain.has(`${author}/${permlink}`)
+      relayL2: async () => 'unused'
     }
   });
   const users = {
@@ -770,11 +796,30 @@ describe.skipIf(!url)('new-post admission (integration)', () => {
     expect(broadcast).to.have.length(1);
   });
 
-  it('refuses a gate comment the gateway never booked: indexed by lite_posts, or only on hived', async (ctx) => {
+  it('answers from HAF whether the gate has a comment operation on the permlink', async (ctx) => {
     if (!standIn) ctx.skip();
-    onChain.add(`${GATE}/itest-on-hived`);
+    await standInOperation(db, 'comment_operation', { author: GATE, permlink: 'itest-haf-root' }, [GATE]);
+    await standInOperation(
+      db,
+      'comment_operation',
+      { author: 'alice', permlink: 'itest-haf-reply', parent_author: GATE, parent_permlink: 'itest-haf-root' },
+      ['alice', GATE]
+    );
+    await standInOperation(db, 'vote_operation', { voter: GATE, author: GATE, permlink: 'itest-haf-voted' }, [GATE]);
+    expect(await l1CommentOperationExists(db, GATE, 'itest-haf-root')).to.equal(true);
+    expect(await l1CommentOperationExists(db, 'alice', 'itest-haf-reply')).to.equal(true);
+    // A reply to the gate and a vote are in the gate's account operations, but not its comments.
+    expect(await l1CommentOperationExists(db, GATE, 'itest-haf-reply')).to.equal(false);
+    expect(await l1CommentOperationExists(db, GATE, 'itest-haf-voted')).to.equal(false);
+    expect(await l1CommentOperationExists(db, GATE, 'itest-haf-absent')).to.equal(false);
+    expect(await l1CommentOperationExists(db, 'itest-no-such-account', 'itest-haf-root')).to.equal(false);
+  });
+
+  it('refuses a gate comment the gateway never booked: indexed by lite_posts, or only in HAF', async (ctx) => {
+    if (!standIn) ctx.skip();
+    await standInOperation(db, 'comment_operation', { author: GATE, permlink: 'itest-on-haf' }, [GATE]);
     await db.query(`INSERT INTO lite_posts.bridge_posts VALUES ($1, 'itest-indexed')`, [GATE]);
-    for (const permlink of ['itest-on-hived', 'itest-indexed'])
+    for (const permlink of ['itest-on-haf', 'itest-indexed'])
       expect(await refusal(relayNew(deps(), at(permlink, users.n1), 'reply', '127.0.0.1'))).to.include({
         code: 'permlink_taken'
       });
@@ -785,22 +830,29 @@ describe.skipIf(!url)('new-post admission (integration)', () => {
     if (!standIn) ctx.skip();
     const permlink = 'itest-race';
     const raced: string[] = [];
-    // Both requests pass admission (the hived lookup) before either takes the slot.
+    // Both requests pass admission (the HAF lookup) before either takes the slot.
     let arrived = 0;
     let bothAdmitted: () => void = () => undefined;
     const admittedTogether = new Promise<void>((resolve) => (bothAdmitted = resolve));
+    const racingDb: Db = {
+      query: async <R extends QueryResultRow>(text: string, params?: unknown[]): Promise<R[]> => {
+        if (text.includes('hive.account_operations_view')) {
+          if ((arrived += 1) === 2) bothAdmitted();
+          await admittedTogether;
+        }
+        return db.query<R>(text, params);
+      },
+      withTransaction: (fn) => db.withTransaction(fn),
+      end: async () => undefined
+    };
     const racing: RelayDeps = {
       ...deps(),
+      db: racingDb,
       broadcaster: {
         ...deps().broadcaster,
         bridgedComment: async (_gate, c) => {
           raced.push(c.attester);
           return `itest-trx-race-${c.attester}`;
-        },
-        commentExists: async () => {
-          if ((arrived += 1) === 2) bothAdmitted();
-          await admittedTogether;
-          return false;
         }
       }
     };

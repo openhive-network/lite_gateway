@@ -132,8 +132,7 @@ async function graduationApp(env: Record<string, string> = {}, linkFails = false
       if (linkFails) throw new Error('could not reach hived');
       relayed.push({ gate: gate.account, app, json });
       return `link-trx-${relayed.length}`;
-    },
-    commentExists: async () => false
+    }
   };
   const deps = withGraduation(
     {

@@ -34,15 +34,6 @@ export type Broadcaster = {
    * a lite-signed L2 transaction relayed as received (POST /l2).
    */
   relayL2(gate: GateKey, app: string, json: string): Promise<string>;
-  /** Whether hived holds the comment (author, permlink) now (database_api.find_comments). */
-  commentExists(author: string, permlink: string): Promise<boolean>;
-};
-
-/** The call the default wax API set does not type. */
-type FindCommentsApi = {
-  database_api: {
-    find_comments: { params: { comments: [string, string][] }; result: { comments: unknown[] } };
-  };
 };
 
 /** hived's delete_comment refusals (hive_evaluator_social.cpp): the comment stays, so a delete becomes a tombstone. */
@@ -59,7 +50,6 @@ export function isDeleteRefusal(error: unknown): boolean {
 }
 
 export function createBroadcaster(chain: Chain, apps: LiteAppIds): Broadcaster {
-  const commentsApi = chain.extend<FindCommentsApi>().api;
   async function comment(
     gate: GateKey,
     c: BridgedComment,
@@ -104,10 +94,6 @@ export function createBroadcaster(chain: Chain, apps: LiteAppIds): Broadcaster {
         custom_json_operation: { id: app, json, required_auths: [], required_posting_auths: [gate.account] }
       });
       return broadcastSigned(chain, tx, gate.postingWif);
-    },
-    async commentExists(author, permlink) {
-      const { comments } = await commentsApi.database_api.find_comments({ comments: [[author, permlink]] });
-      return comments.length > 0;
     }
   };
 }
