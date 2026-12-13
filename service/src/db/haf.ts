@@ -113,6 +113,28 @@ export async function bridgedPostIndexed(db: Queryable, l1Author: string, permli
 }
 
 /**
+ * Whether HAF holds a comment_operation by `author` on `permlink` (in an irreversible or a
+ * current-fork reversible block), read through the author's account operations of that type
+ * (indexed by account and operation type) rather than a scan of all operations. A comment
+ * deleted on chain still counts. HAF does not yet hold a comment broadcast to hived but not
+ * in a block HAF has synced.
+ */
+export async function l1CommentOperationExists(db: Queryable, author: string, permlink: string): Promise<boolean> {
+  const rows = await db.query(
+    `SELECT 1
+       FROM hive.account_operations_view ao
+       JOIN hive.operations_view o ON o.id = ao.operation_id
+      WHERE ao.account_id = (SELECT a.id FROM hive.accounts_view a WHERE a.name = $1)
+        AND ao.op_type_id = (SELECT t.id FROM hafd.operation_types t WHERE t.name = 'hive::protocol::comment_operation')
+        AND o.body_value ->> 'author' = $1
+        AND o.body_value ->> 'permlink' = $2
+      LIMIT 1`,
+    [author, permlink]
+  );
+  return rows.length > 0;
+}
+
+/**
  * Whether lite_posts.bridge_gates has a `gateway_url` column (lite_posts indexes the URL of
  * `register_gate`); undefined when the table itself is missing.
  */

@@ -242,9 +242,11 @@ sign_window_s }`; `depth: 0` means this gateway never queues.
 gate that this gateway booked (a live post of the same lite account: use `/edit`; another
 account's; or a deleted one, whoever attests it) and for any comment of the gate on chain the
 gateway never booked. The chain is read from `lite_posts.bridge_posts` first (a row answers
-without a round trip) and otherwise from hived (`database_api.find_comments`): lite_posts
-indexes only the gate comments carrying a bridge marker, so only hived can say a permlink is
-free. A queued root post's permlink is checked again when it is posted.
+and otherwise from HAF (the gate's `comment_operation`s in `hive.account_operations_view`):
+lite_posts indexes only the gate comments carrying a bridge marker, so only HAF can say a
+permlink is free. HAF misses a comment broadcast to hived but not yet in a block it synced
+(this gateway's own in-flight posts are booked); a comment deleted on chain still counts as
+taken. When HAF cannot answer, the post is refused `relay_unavailable` (503). A queued root post's permlink is checked again when it is posted.
 
 **A signed transaction is relayed once.** The replay store
 (`lite_gateway.relayed_digests (digest, app, expiration, relayed_at)`) keys every relayed

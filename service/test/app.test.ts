@@ -69,8 +69,7 @@ const stubBroadcaster: Broadcaster = {
   bridgedComment: async () => 'trx',
   deleteComment: async () => 'trx',
   tombstoneComment: async () => 'trx',
-  relayL2: async () => 'trx',
-  commentExists: async () => false
+  relayL2: async () => 'trx'
 };
 
 function deps(overrides: Partial<RelayDeps> = {}): GraduationDeps {
@@ -305,6 +304,12 @@ class FakeGatewayDb implements Db {
   readonly relayed = new FakeRelayedDigests();
   /** lite_posts.bridge_posts, as `<l1_author>/<permlink>`. */
   readonly bridged = new Set<string>();
+  /** The comment operations HAF holds, as `<author>/<permlink>`. */
+  readonly onChain = new Set<string>();
+  /** The (author/permlink) comment operations asked of HAF. */
+  readonly lookups: string[] = [];
+  /** HAF's comment-operation lookup fails. */
+  hafDown = false;
   released = false;
   identityTouches = 0;
   quotaTaken = 0;
@@ -324,6 +329,11 @@ class FakeGatewayDb implements Db {
     if (text.includes('FROM lite_account.lite_accounts'))
       return rows(this.authorities.roles.has(`did:lite:${String(params[0])}`) ? [{ x: 1 }] : []);
     if (text.includes('lite_posts.bridge_posts')) return rows(this.bridged.has(key) ? [{ x: 1 }] : []);
+    if (text.includes('hive.account_operations_view')) {
+      this.lookups.push(key);
+      if (this.hafDown) throw new Error('canceling statement due to statement timeout');
+      return rows(this.onChain.has(key) ? [{ x: 1 }] : []);
+    }
     if (text.includes('INSERT INTO lite_gateway.identities')) {
       this.identityTouches += 1;
       return rows([{ tier: 'probation', registered_at: new Date(), banned_at: null, banned_reason: null }]);
@@ -418,18 +428,16 @@ type Calls = {
   comments: BridgedComment[];
   tombstones: { c: BridgedComment; l2: L2Envelope[] }[];
   deletes: L2Envelope[][];
-  /** The (author/permlink) comments asked of hived. */
-  lookups: string[];
   /** The next this many bridgedComment broadcasts fail. */
   failComments: number;
 };
 
 /**
  * A broadcaster that records what it was asked to broadcast; deleteComment fails with
- * `deleteError` if set; hived holds the comments `onChain` (author/permlink).
+ * `deleteError` if set.
  */
-function recordingBroadcaster(deleteError?: Error, onChain: string[] = []): { broadcaster: Broadcaster; calls: Calls } {
-  const calls: Calls = { comments: [], tombstones: [], deletes: [], lookups: [], failComments: 0 };
+function recordingBroadcaster(deleteError?: Error): { broadcaster: Broadcaster; calls: Calls } {
+  const calls: Calls = { comments: [], tombstones: [], deletes: [], failComments: 0 };
   const broadcaster: Broadcaster = {
     bridgedComment: async (_gate, c) => {
       if (calls.failComments > 0) {
@@ -448,11 +456,7 @@ function recordingBroadcaster(deleteError?: Error, onChain: string[] = []): { br
       calls.tombstones.push({ c, l2 });
       return 'trx-tombstone';
     },
-    relayL2: async () => 'trx-l2',
-    commentExists: async (author, permlink) => {
-      calls.lookups.push(`${author}/${permlink}`);
-      return onChain.includes(`${author}/${permlink}`);
-    }
+    relayL2: async () => 'trx-l2'
   };
   return { broadcaster, calls };
 }
@@ -464,7 +468,8 @@ async function relayApp(
 ) {
   const db = new FakeGatewayDb();
   if (post) db.posts.set(`${post.l1_author}/${post.permlink}`, post);
-  const { broadcaster, calls } = recordingBroadcaster(deleteError, opts.onChain);
+  for (const comment of opts.onChain ?? []) db.onChain.add(comment);
+  const { broadcaster, calls } = recordingBroadcaster(deleteError);
   const app = await buildApp(
     deps({ db, broadcaster, ...(opts.captcha ? { captcha: opts.captcha } : {}) }),
     hivedUp,
@@ -1110,7 +1115,7 @@ describe('a new post takes only a free permlink', () => {
     }
   });
 
-  it('refuses a comment of the gate this gateway never booked: lite_posts first, else hived', async () => {
+  it('refuses a comment of the gate this gateway never booked: lite_posts first, else HAF', async () => {
     const root = { parent_author: '', parent_permlink: 'test', title: 'T', body: 'root', tags: ['test'] };
     const onChain = await relayApp(undefined, undefined, { onChain: [`gate1/${PERMLINK}`] });
     const res = await onChain.app.inject({
@@ -1120,7 +1125,7 @@ describe('a new post takes only a free permlink', () => {
     });
     expect(res.statusCode).to.equal(409);
     expect(res.json()).to.include({ code: 'permlink_taken' });
-    expect(onChain.calls.lookups).to.deep.equal([`gate1/${PERMLINK}`]);
+    expect(onChain.db.lookups).to.deep.equal([`gate1/${PERMLINK}`]);
     expect(onChain.calls.comments).to.have.length(0);
     expect(onChain.db.quotaTaken).to.equal(0);
     await onChain.app.close();
@@ -1133,19 +1138,32 @@ describe('a new post takes only a free permlink', () => {
       payload: newPostAt(PERMLINK, IDENTITY, REPLY)
     });
     expect(again.json()).to.include({ code: 'permlink_taken' });
-    expect(indexed.calls.lookups).to.deep.equal([]);
+    expect(indexed.db.lookups).to.deep.equal([]);
     await indexed.app.close();
   });
 
-  it('relays a free permlink once hived says it is free', async () => {
+  it('relays a free permlink once HAF says it is free', async () => {
     const { app, db, calls } = await relayApp(undefined);
     const req = newPost(IDENTITY);
     const res = await app.inject({ method: 'POST', url: '/reply', payload: req });
     expect(res.statusCode, res.body).to.equal(200);
-    expect(calls.lookups).to.have.length(1);
+    expect(db.lookups).to.have.length(1);
     expect(calls.comments).to.have.length(1);
     expect(db.quotaTaken).to.equal(1);
     expect(db.relayed.digests.size).to.equal(1);
+    await app.close();
+  });
+
+  it('answers relay_unavailable when HAF cannot say whether the permlink is free, charging nothing', async () => {
+    const { app, db, calls } = await relayApp(undefined);
+    db.hafDown = true;
+    const res = await app.inject({ method: 'POST', url: '/reply', payload: newPostAt(PERMLINK, IDENTITY, REPLY) });
+    expect(res.statusCode).to.equal(503);
+    expect(res.json()).to.include({ code: 'relay_unavailable' });
+    expect(db.lookups).to.deep.equal([`gate1/${PERMLINK}`]);
+    expect(calls.comments).to.have.length(0);
+    expect(db.quotaTaken).to.equal(0);
+    expect(db.relayed.digests.size).to.equal(0);
     await app.close();
   });
 
@@ -1161,7 +1179,7 @@ describe('a new post takes only a free permlink', () => {
     const res = await app.inject({ method: 'POST', url: '/reply', payload: newPostAt(PERMLINK, IDENTITY, REPLY) });
     expect(res.statusCode).to.equal(409);
     expect(res.json()).to.include({ code: 'permlink_taken' });
-    expect(calls.lookups).to.have.length(1);
+    expect(db.lookups).to.have.length(1);
     expect(calls.comments).to.have.length(0);
     expect(db.released).to.equal(true);
     expect(db.refunds).to.equal(1);
