@@ -114,22 +114,49 @@ export async function bridgedPostIndexed(db: Queryable, l1Author: string, permli
 
 /**
  * Whether HAF holds a comment_operation by `author` on `permlink` (in an irreversible or a
- * current-fork reversible block), read through the author's account operations of that type
- * (indexed by account and operation type) rather than a scan of all operations. A comment
- * deleted on chain still counts. HAF does not yet hold a comment broadcast to hived but not
- * in a block HAF has synced.
+ * current-fork reversible block). A comment deleted on chain still counts. HAF does not yet
+ * hold a comment broadcast to hived but not in a block HAF has synced.
+ *
+ * HAF has no index on a comment's permlink, so the author's comments in irreversible blocks
+ * are kept in lite_gateway.gate_comments, up to an account_op_seq_no in
+ * lite_gateway.gate_comment_scans; HAF is read only for the author's comment operations past
+ * it (all of them on an author's first check), and the irreversible ones among them are
+ * copied over in the same statement.
  */
 export async function l1CommentOperationExists(db: Queryable, author: string, permlink: string): Promise<boolean> {
+  // The mark is bound as a value, not read in the statement: the planner then expects the few
+  // operations past it, not a third of the author's history.
+  const marks = await db.query<{ account_op_seq_no: string }>(
+    `SELECT account_op_seq_no FROM lite_gateway.gate_comment_scans WHERE author = $1`,
+    [author]
+  );
   const rows = await db.query(
-    `SELECT 1
-       FROM hive.account_operations_view ao
-       JOIN hive.operations_view o ON o.id = ao.operation_id
-      WHERE ao.account_id = (SELECT a.id FROM hive.accounts_view a WHERE a.name = $1)
-        AND ao.op_type_id = (SELECT t.id FROM hafd.operation_types t WHERE t.name = 'hive::protocol::comment_operation')
-        AND o.body_value ->> 'author' = $1
-        AND o.body_value ->> 'permlink' = $2
-      LIMIT 1`,
-    [author, permlink]
+    `WITH ops AS MATERIALIZED (
+       SELECT ao.account_op_seq_no AS seq, ao.block_num,
+              -- a subplan per operation, never a join strategy that scans the operations
+              (SELECT o.body_value FROM hive.operations_view o WHERE o.id = ao.operation_id) AS body
+         FROM hive.account_operations_view ao
+        WHERE ao.account_id = (SELECT a.id FROM hive.accounts_view a WHERE a.name = $1::text)
+          AND ao.account_op_seq_no > $3::int
+          AND ao.op_type_id = (SELECT t.id FROM hafd.operation_types t WHERE t.name = 'hive::protocol::comment_operation')
+     ), tail AS (
+       SELECT seq, block_num, body ->> 'author' AS author, body ->> 'permlink' AS permlink FROM ops
+     ), settled AS (
+       SELECT * FROM tail WHERE block_num <= hive.app_get_irreversible_block()
+     ), indexed AS (
+       INSERT INTO lite_gateway.gate_comments (author, permlink)
+       SELECT DISTINCT $1::text, permlink FROM settled WHERE author = $1::text
+       ON CONFLICT DO NOTHING
+     ), scanned AS (
+       INSERT INTO lite_gateway.gate_comment_scans (author, account_op_seq_no)
+       SELECT $1::text, max(seq) FROM settled HAVING max(seq) IS NOT NULL
+       ON CONFLICT (author) DO UPDATE
+         SET account_op_seq_no = GREATEST(gate_comment_scans.account_op_seq_no, EXCLUDED.account_op_seq_no)
+     )
+     SELECT 1
+      WHERE EXISTS (SELECT 1 FROM lite_gateway.gate_comments c WHERE c.author = $1::text AND c.permlink = $2::text)
+         OR EXISTS (SELECT 1 FROM tail WHERE tail.author = $1::text AND tail.permlink = $2::text)`,
+    [author, permlink, marks[0]?.account_op_seq_no ?? -1]
   );
   return rows.length > 0;
 }
