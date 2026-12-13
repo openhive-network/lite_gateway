@@ -275,5 +275,10 @@ publish_package:
     - .lite_account_package
   needs:
     - build_package
+  # keeps the template's unpack of build_package's tarball into SOURCE_DIR, which
+  # npm_publish.sh publishes; without it the raw source (no dist/) is published
+  before_script:
+    - python3 "${CI_PROJECT_DIR}/npm-common-config/scripts/python/pnpm-catalog-sync.py" "${CI_PROJECT_DIR}/pnpm-workspace.yaml"
+    - !reference [.npm_process_built_package_tarball, before_script]
   rules:
     - if: '$CI_COMMIT_BRANCH == "master" || $CI_COMMIT_TAG'
