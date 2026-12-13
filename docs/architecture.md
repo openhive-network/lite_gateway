@@ -116,7 +116,8 @@ database (the installer tolerates their absence; `/health` reports `degraded`).
   keep the creator's balance near the treasury buffer, and the process and its environment
   as protected as an active key.
 - Abuse brakes: in-process IP/client rate limit (`LITE_GATEWAY_RATE_LIMIT_IP` / `_CLIENT` /
-  `_WINDOW_S`), per-identity daily quota, bans (`identities.banned_at`, set by an operator
+  `_WINDOW_S`; the IP is the left-most `X-Forwarded-For` entry, which the edge must normalise:
+  README, "Client address"), per-identity daily quota, bans (`identities.banned_at`, set by an operator
   for now), CAPTCHA at registration, and for `POST /l2` an app/method allow-list
   (`LITE_GATEWAY_L2_APPS`) and per-DID windows counted in the database (`LITE_GATEWAY_L2_RATE`,
   and `LITE_GATEWAY_AUTHORITY_RATE` for `update_authority`).
