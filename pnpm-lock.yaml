@@ -7,8 +7,8 @@ settings:
 catalogs:
   hiveio-toolset:
     '@hiveio/wax':
-      specifier: 1.28.10-rc1-stable.261211184218
-      version: 1.28.10-rc1-stable.261211184218
+      specifier: 2.1.0
+      version: 2.1.0
   typescript-toolset:
     tsx:
       specifier: 4.23.15
@@ -18,7 +18,7 @@ catalogs:
       version: 6.0.3
 
 overrides:
-  '@hiveio/beekeeper': 1.28.9-rc0-stable.261107004332
+  '@hiveio/beekeeper': 1.28.10
 
 importers:
 
@@ -75,7 +75,7 @@ importers:
         version: link:../packages/lite-account
       '@hiveio/wax':
         specifier: catalog:hiveio-toolset
-        version: 1.28.10-rc1-stable.261211184218
+        version: 2.1.0
       fastify:
         specifier: ^5.4.0
         version: 5.12.7
@@ -478,8 +478,8 @@ packages:
   '@fastify/proxy-addr@5.1.2':
     resolution: {integrity: sha512-uqB4QsgVoro0XDC+DIftIMGXHdBPn+lK6Ek3xXAIxPMCJfqxnbtyEoMCm2KPUVOuIosd7Cyw9HawEqMFM/UA+g==}
 
-  '@hiveio/wax@1.28.10-rc1-stable.261211184218':
-    resolution: {integrity: sha1-WpC3sN9WyZkV+/JGuSVhmcvlFJY=, tarball: https://gitlab.syncad.com/api/v4/projects/419/packages/npm/@hiveio/wax/-/@hiveio/wax-1.28.10-rc1-stable.261211184218.tgz}
+  '@hiveio/wax@2.1.0':
+    resolution: {integrity: sha1-FMxSpiqfWC0NhIIDzoloYXQJx9s=, tarball: https://gitlab.syncad.com/api/v4/projects/419/packages/npm/@hiveio/wax/-/@hiveio/wax-2.1.0.tgz}
     engines: {node: '>=24'}
 
   '@humanfs/core@0.19.2':
@@ -1744,7 +1744,7 @@ snapshots:
       '@fastify/forwarded': 3.1.1
       ipaddr.js: 2.5.0
 
-  '@hiveio/wax@1.28.10-rc1-stable.261211184218':
+  '@hiveio/wax@2.1.0':
     dependencies:
       events: 3.3.0
 
